@@ -1,0 +1,13 @@
+[theme]
+base = "light"
+primaryColor = "#2B4C6F"
+backgroundColor = "#F7F8F9"
+secondaryBackgroundColor = "#EEF1F4"
+textColor = "#1B2430"
+
+[server]
+# Large M1 exports are common; files in ./data have no limit at all.
+maxUploadSize = 2048
+
+[browser]
+gatherUsageStats = false

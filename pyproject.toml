@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "edgeproof"
+version = "0.1.0"
+description = "A backtester built to tell you when your strategy has no edge."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["backtesting", "trading", "forex", "validation", "quant"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "pyarrow>=12",
+]
+
+[project.optional-dependencies]
+dashboard = [
+    "streamlit>=1.30",
+    "plotly>=5.18",
+]
+dev = [
+    "pytest>=7.4",
+]
+
+[project.scripts]
+edgeproof = "edgeproof.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["edgeproof*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
