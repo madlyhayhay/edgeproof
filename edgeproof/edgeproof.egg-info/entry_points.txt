@@ -1,0 +1,2 @@
+[console_scripts]
+edgeproof = edgeproof.cli:main

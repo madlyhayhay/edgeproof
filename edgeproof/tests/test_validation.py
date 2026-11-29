@@ -1,0 +1,115 @@
+"""The gate battery, on markets where the right answer is known."""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from edgeproof import EngineConfig, MarketSpec, Param, Strategy, ValidationConfig, evaluate
+from edgeproof.strategies.builtin import DonchianBreakout
+from edgeproof.strategy import market_signals
+from edgeproof.synthetic import make_demo
+from edgeproof.validate import cap_top, detrend_yearly, lookahead_check
+
+MARKET = MarketSpec("DEMO", spread=0.01, slippage=0.002, contract_size=100, leverage=30)
+FAST = ValidationConfig(control_draws=10, bootstrap_reps=300)
+
+
+def gates(v):
+    return {g.key: g.passed for g in v.gates}
+
+
+def test_random_walk_fails():
+    v = evaluate([make_demo("random_walk", years=2, seed=3)], DonchianBreakout(), "M15",
+                 MARKET, EngineConfig(), FAST)
+    assert v.verdict == "FAIL"
+
+
+def test_trend_rider_is_caught_by_the_drift_gate():
+    """A long-only rule on a market that only goes up looks profitable and beats
+    the coin-flip control. Only removing the drift exposes it."""
+    v = evaluate([make_demo("trending", seed=2)], DonchianBreakout(long_only=True), "H1",
+                 MARKET, EngineConfig(), FAST)
+    g = gates(v)
+    assert v.mean_r > 0
+    assert g["control"] is True
+    assert g["drift"] is False
+    assert v.verdict == "FAIL"
+
+
+def test_profit_from_the_bracket_alone_fails_the_coin_flip():
+    """On a market where trends persist, random entries with a 2R target make
+    money in either direction. The entry carries no information, so it must not
+    pass - this got through when the control gate only compared averages."""
+    from edgeproof.strategies.builtin import RandomEntry
+    market = make_demo("momentum", seed=1)
+    cfg = ValidationConfig(control_draws=30, bootstrap_reps=300, run_probes=False)
+    runs = [evaluate([market], RandomEntry(seed=s), "H1", MARKET, EngineConfig(), cfg)
+            for s in range(1, 9)]
+    assert np.mean([v.mean_r for v in runs]) > 0            # the bracket does make money
+    # A one-sided 95% test lets a random strategy through about 1 time in 20 -
+    # seed 1 here is one of those (z = 1.7). Judged only against the controls'
+    # average, about half would get through, by symmetry.
+    assert sum(gates(v)["control"] for v in runs) <= 1
+    assert sum(v.verdict == "PASS" for v in runs) <= 1
+
+
+def test_planted_edge_passes():
+    v = evaluate([make_demo("momentum", seed=1)], DonchianBreakout(), "H1",
+                 MARKET, EngineConfig(), FAST)
+    assert v.verdict == "PASS", v.reasons
+
+
+def test_several_markets_add_the_cross_market_gate():
+    a = make_demo("random_walk", years=1, seed=1, symbol="AAA")
+    b = make_demo("random_walk", years=1, seed=2, symbol="BBB")
+    v = evaluate([a, b], DonchianBreakout(), "H1", MARKET, EngineConfig(),
+                 ValidationConfig(control_draws=5, bootstrap_reps=200, run_probes=False))
+    assert "symbols" in gates(v)
+    assert set(v.trades["symbol"]) == {"AAA", "BBB"}
+    assert list(v.per_symbol.index) == ["AAA", "BBB"]
+
+
+class Cheater(Strategy):
+    name = "cheater"
+    params = (Param("x", 1),)
+
+    def generate(self, bars):
+        nxt = bars["close"].shift(-1)                     # tomorrow's close: lookahead
+        d = np.where(nxt > bars["close"], 1, np.where(nxt < bars["close"], -1, 0))
+        return market_signals(bars, d, 2.0, 2.0)
+
+
+def test_lookahead_is_detected():
+    d = make_demo("random_walk", years=1, seed=1)
+    v = evaluate([d], Cheater(), "H1", MARKET, EngineConfig(),
+                 ValidationConfig(control_draws=5, bootstrap_reps=200, run_probes=False))
+    assert gates(v)["lookahead"] is False
+    assert v.verdict == "FAIL"
+
+
+def test_cap_top_spares_a_fixed_payoff_and_breaks_outliers():
+    steady = np.array([2.0] * 40 + [-1.0] * 60)                  # +0.2R, no outliers
+    lucky = np.array([30.0] * 3 + [-0.5] * 97)                   # +0.415R from 3 trades
+    assert cap_top(steady, 0.05) > 0
+    assert cap_top(lucky, 0.05) < 0
+
+
+def test_detrend_removes_each_years_drift():
+    idx = pd.date_range("2022-01-01", "2024-12-31", freq="1D", tz="UTC")
+    close = 100 * np.exp(np.cumsum(np.full(len(idx), 0.001)))       # +0.1% a day
+    bars = pd.DataFrame({"open": close, "high": close, "low": close, "close": close}, index=idx)
+    out, _ = detrend_yearly(bars)
+    r = np.log(out["close"]).diff().fillna(0.0)
+    for _, grp in r.groupby(r.index.year):
+        assert abs(grp.mean()) < 1e-5                                 # from 1e-3
+    assert abs(np.log(out["close"].iloc[-1] / out["close"].iloc[0])) < 0.01  # was +1.09
+
+
+@pytest.mark.parametrize("cls_name", ["RandomEntry", "MovingAverageCross", "DonchianBreakout",
+                                      "ZScore", "InsideBarBreakout", "Quasimodo"])
+def test_builtin_strategies_do_not_look_ahead(cls_name):
+    from edgeproof.data import add_atr, resample
+    from edgeproof.strategies import builtin
+    bars = add_atr(resample(make_demo("random_walk", years=1, seed=5).bars, "M15"))
+    ok, msg = lookahead_check(getattr(builtin, cls_name)(), bars)
+    assert ok, msg
