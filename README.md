@@ -173,6 +173,19 @@ tests, so a strategy with no real edge that fools every other gate still gets
 through about 1 time in 20 - which is why the holdout and forward-testing
 still matter.
 
+Measured over 20 seeds per case:
+
+| Case | Should | PASS rate | Mean R |
+|---|---|---|---|
+| Random walk, four different strategies | fail | 0% | -0.03 to -0.05 |
+| Trending market, long-only rules | fail | 0% and 5% | +0.19 to +0.22 |
+| Planted trends, random entries | fail | 10% | +0.06 |
+| Planted trends, trend-following (three rules) | pass | 95-100% | +0.11 to +0.36 |
+
+Overall: **2.1% of 140 no-edge runs passed; 98.3% of 60 real-edge runs passed.**
+Note how profitable the trending-market rules look - +0.2R a trade - while
+having no edge at all.
+
 You can reproduce these numbers - or check a change you've made to the gates -
 with `python examples/calibrate_gates.py`.
 
