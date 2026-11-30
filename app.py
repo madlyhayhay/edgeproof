@@ -156,16 +156,34 @@ def _spec_for(sym: str) -> MarketSpec:
     return MarketSpec(symbol=sym, **vals)
 
 
+#: One-click examples on the demo markets, also reachable as ?example=<key>:
+#: key -> (demo market, Donchian parameters, label)
+EXAMPLES = {
+    "edge": ("momentum", dict(), "A real edge: trend-following on persistent trends"),
+    "fake": ("trending", dict(long_only=True), "A fake edge: long-only in a market that only rises"),
+    "none": ("random_walk", dict(), "No edge: the same rule on a random walk"),
+}
+_EX_STRATEGY = "Donchian channel breakout"
+
+# Opening an example sets the sidebar to match it, so it can be tweaked and re-run.
+_wanted = st.query_params.get("example")
+if _wanted in EXAMPLES and st.session_state.get("_synced") != _wanted:
+    _kind, _kw, _ = EXAMPLES[_wanted]
+    st.session_state.update({"source": "Demo market", "demo_kind": _kind,
+                             "strategy_name": _EX_STRATEGY, "tf_DonchianBreakout": "H1",
+                             "p_DonchianBreakout_long_only": _kw.get("long_only", False),
+                             "_synced": _wanted})
+
 # ------------------------------------------------------------------ sidebar
 st.sidebar.markdown("### 1 · Data")
 source = st.sidebar.radio("Source", ["Demo market", "Upload files", "Files in the data/ folder"],
-                          label_visibility="collapsed")
+                          label_visibility="collapsed", key="source")
 datasets = []
 is_demo = source == "Demo market"
 load_errors = []
 
 if is_demo:
-    kind = st.sidebar.selectbox("Demo market", list(KINDS),
+    kind = st.sidebar.selectbox("Demo market", list(KINDS), key="demo_kind",
                                 format_func=lambda k: KINDS[k]["label"])
     c1, c2 = st.sidebar.columns(2)
     years = c1.number_input("Years", 1.0, 6.0, 3.0, 0.5)
@@ -248,8 +266,9 @@ if symbols:
 st.sidebar.markdown("### 3 · Account")
 a1, a2 = st.sidebar.columns(2)
 balance = a1.number_input("Starting balance", 100.0, 1e9, 10_000.0, 500.0)
-sizing = a2.selectbox("Sizing", ["Risk % per trade", "Fixed lots"])
-if sizing == "Risk % per trade":
+sizing = a2.selectbox("Sizing", ["Risk-based", "Fixed lots"],
+                      help="Risk-based: each trade sized so its stop costs a set % of equity.")
+if sizing == "Risk-based":
     risk_pct = a1.number_input("Risk %", 0.05, 20.0, 1.0, 0.25)
     lots = 0.1
 else:
@@ -262,34 +281,41 @@ min_lot_policy = a2.selectbox("Below min lot", ["skip", "round_up"],
 st.sidebar.markdown("### 4 · Strategy")
 strategies, strat_errors = available([USER_DIR])
 names = list(strategies)
-sname = st.sidebar.selectbox("Strategy", names)
+if st.session_state.get("strategy_name") not in names:
+    st.session_state["strategy_name"] = names[0]
+sname = st.sidebar.selectbox("Strategy", names, key="strategy_name")
 SCls = strategies[sname]
 st.sidebar.caption(SCls.description)
 base_tf = max((d.timeframe_minutes for d in datasets if np.isfinite(d.timeframe_minutes)), default=1)
-tf_opts = [t for t in TIMEFRAMES if tf_minutes(t) >= base_tf * 0.9]
-default_tf = SCls.timeframe if SCls.timeframe in tf_opts else (tf_opts[0] if tf_opts else "H1")
-timeframe = st.sidebar.selectbox("Timeframe", tf_opts or ["H1"],
-                                 index=(tf_opts.index(default_tf) if default_tf in tf_opts else 0))
+tf_opts = [t for t in TIMEFRAMES if tf_minutes(t) >= base_tf * 0.9] or ["H1"]
+default_tf = SCls.timeframe if SCls.timeframe in tf_opts else tf_opts[0]
+# one timeframe memory per strategy, starting at that strategy's own default
+tf_key = f"tf_{SCls.__name__}"
+if st.session_state.get(tf_key) not in tf_opts:
+    st.session_state[tf_key] = default_tf
+timeframe = st.sidebar.selectbox("Timeframe", tf_opts, key=tf_key)
 values = {}
 for p in SCls.params:
+    # Defaults go into session state, never into the widget call, so an example
+    # (or anything else) can set a value without Streamlit's double-default warning.
     key = f"p_{SCls.__name__}_{p.name}"
+    st.session_state.setdefault(key, p.default)
     label = p.name.replace("_", " ")
+    tip = p.help or None
     if p.choices:
-        values[p.name] = st.sidebar.selectbox(label, list(p.choices),
-                                              index=list(p.choices).index(p.default), key=key,
-                                              help=p.help or None)
+        values[p.name] = st.sidebar.selectbox(label, list(p.choices), key=key, help=tip)
     elif isinstance(p.default, bool):
-        values[p.name] = st.sidebar.checkbox(label, p.default, key=key, help=p.help or None)
+        values[p.name] = st.sidebar.checkbox(label, key=key, help=tip)
     elif isinstance(p.default, int):
         values[p.name] = st.sidebar.number_input(
-            label, int(p.min) if p.min is not None else None,
-            int(p.max) if p.max is not None else None, int(p.default),
-            int(p.step or 1), key=key, help=p.help or None)
+            label, min_value=int(p.min) if p.min is not None else None,
+            max_value=int(p.max) if p.max is not None else None,
+            step=int(p.step or 1), key=key, help=tip)
     else:
         values[p.name] = st.sidebar.number_input(
-            label, float(p.min) if p.min is not None else None,
-            float(p.max) if p.max is not None else None, float(p.default),
-            float(p.step) if p.step else None, key=key, help=p.help or None)
+            label, min_value=float(p.min) if p.min is not None else None,
+            max_value=float(p.max) if p.max is not None else None,
+            step=float(p.step) if p.step else None, key=key, help=tip)
 with st.sidebar.expander("Execution"):
     max_hold = st.number_input("Max bars in a trade", 1, 10_000, 48, 1,
                                help="Time exit, counted in strategy-timeframe bars.")
@@ -323,28 +349,53 @@ for e in load_errors:
 for e in strat_errors:
     st.warning(f"Could not load a strategy from my_strategies/ - {e}")
 
-if run and datasets:
-    specs = {d.symbol: _spec_for(d.symbol) for d in datasets}
+def _run(datasets_, strat, tf, specs, cfg, vcfg, acfg, example=None) -> None:
     try:
-        strat = SCls(**values)
-        cfg = EngineConfig(max_hold=int(max_hold), limit_valid=int(limit_valid),
-                           limit_fill=limit_fill)
-        vcfg = ValidationConfig(holdout_frac=holdout / 100, control_draws=int(draws),
-                                bootstrap_reps=int(boot), run_probes=probes)
         bar = st.progress(0.0, "Starting")
-        res = evaluate(datasets, strat, timeframe, specs, cfg, vcfg,
+        res = evaluate(datasets_, strat, tf, specs, cfg, vcfg,
                        progress=lambda f, m: bar.progress(f, m))
         bar.empty()
-        acfg = AccountConfig(balance=float(balance),
-                             sizing="risk_pct" if sizing.startswith("Risk") else "fixed_lots",
-                             risk_pct=float(risk_pct), lots=float(lots),
-                             min_lot_policy=min_lot_policy)
         accounts = {s: simulate(res.trades[res.trades["symbol"] == s], specs[s], acfg)
                     for s in specs}
         st.session_state["result"] = dict(res=res, accounts=accounts, strat=repr(strat),
-                                          tf=timeframe, specs=specs)
+                                          tf=tf, specs=specs, example=example)
     except Exception as exc:  # noqa: BLE001
         st.error(f"{type(exc).__name__}: {exc}")
+
+
+def _run_example(key: str) -> None:
+    from edgeproof.strategies.builtin import DonchianBreakout
+    kind, kw, _ = EXAMPLES[key]
+    d = _load_demo(kind, 3.0, 1)
+    spec = MarketSpec(d.symbol, spread=0.01, slippage=0.002, contract_size=100, leverage=30)
+    _run([d], DonchianBreakout(**kw), "H1", {d.symbol: spec}, EngineConfig(),
+         ValidationConfig(), AccountConfig(), example=key)
+
+
+if run and datasets:
+    if "example" in st.query_params:       # your own run replaces the example for good
+        del st.query_params["example"]
+    specs = {d.symbol: _spec_for(d.symbol) for d in datasets}
+    try:
+        strat = SCls(**values)
+    except Exception as exc:  # noqa: BLE001
+        st.error(f"{type(exc).__name__}: {exc}")
+        strat = None
+    if strat is not None:
+        _run(datasets, strat, timeframe, specs,
+             EngineConfig(max_hold=int(max_hold), limit_valid=int(limit_valid),
+                          limit_fill=limit_fill),
+             ValidationConfig(holdout_frac=holdout / 100, control_draws=int(draws),
+                              bootstrap_reps=int(boot), run_probes=probes),
+             AccountConfig(balance=float(balance),
+                           sizing="risk_pct" if sizing.startswith("Risk") else "fixed_lots",
+                           risk_pct=float(risk_pct), lots=float(lots),
+                           min_lot_policy=min_lot_policy))
+
+wanted = st.query_params.get("example")
+if wanted in EXAMPLES and not run and \
+        (st.session_state.get("result") or {}).get("example") != wanted:
+    _run_example(wanted)
 
 result = st.session_state.get("result")
 
@@ -377,7 +428,17 @@ if not result:
         if datasets:
             d = datasets[0]
             chart(plots.price(d.bars, f"{d.symbol} - {d.report.rows_kept:,} {d.report.timeframe} bars"))
+    st.markdown("#### Or see an example result first")
+    cols = st.columns(len(EXAMPLES))
+    for col, (key, (_, _, label)) in zip(cols, EXAMPLES.items()):
+        if col.button(label, key=f"ex_{key}"):
+            st.query_params["example"] = key
+            st.rerun()
     st.stop()
+
+if result.get("example"):
+    st.info(f"Example: {EXAMPLES[result['example']][2]} (Donchian breakout, H1, demo market). "
+            "Load your own data in the sidebar and press Run to replace it.")
 
 res = result["res"]
 accounts = result["accounts"]
@@ -452,6 +513,8 @@ with t_equity:
         ("Leverage needed", f"1:{s['max_leverage_needed']:.0f}" if np.isfinite(s['max_leverage_needed']) else "-",
          f"broker allows 1:{s['broker_leverage']:.0f}"),
         ("Losing streak", f"{s['longest_losing_streak']}", "longest, in trades"),
+        ("Profit factor", f"{s['profit_factor']:.2f}" if np.isfinite(s["profit_factor"]) else "-",
+         f"{s['win_rate']:.1%} of trades won" if np.isfinite(s["win_rate"]) else ""),
     ])
     chart(plots.equity(acc.equity, f"{pick} - account equity"))
     counts = pd.Series(s["status_counts"], name="trades").rename_axis("what happened").reset_index()

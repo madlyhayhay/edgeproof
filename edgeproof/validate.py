@@ -484,8 +484,8 @@ def _score(trades, detr, control_means, probes, prepared, vcfg, rng, notes) -> V
         reasons = warn
     else:
         verdict = "PASS"
-        reasons = ["Every gate passed. That makes it a candidate worth forward-testing, "
-                   "not a proven edge."]
+        reasons = ["Next step: forward-test it on a demo account or very small size before "
+                   "trusting it with real money. Markets change; an edge that was real can stop."]
     if verdict == "FAIL" and warn:
         reasons += warn
     return Validation(trades, gates, probes, verdict, reasons, control_means, detr, per,

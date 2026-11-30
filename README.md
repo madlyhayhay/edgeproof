@@ -1,6 +1,16 @@
 # edgeproof
 
+[![tests](https://github.com/madlyhayhay/edgeproof/actions/workflows/tests.yml/badge.svg)](https://github.com/madlyhayhay/edgeproof/actions/workflows/tests.yml)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-2B4C6F)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2B4C6F)](LICENSE)
+
 **A backtester built to tell you when your strategy has no edge.**
+
+![edgeproof failing a strategy that made +132%](docs/images/verdict-fake-edge.png)
+
+<sub>A long-only breakout that returned +132%, with a 1.39 profit factor, and beat a
+coin flip at z = 4.5. It still fails: with the market's trend removed it loses
+money. It only made money because the market went up.</sub>
 
 Most backtesters answer *"did this make money on this history?"* edgeproof
 also answers the question that matters: *"is that evidence of an edge, or an
@@ -22,7 +32,7 @@ reasons were mostly mechanical. Each of those reasons became a test.
 ## Quick start
 
 ```bash
-git clone https://github.com/YOUR-USERNAME/edgeproof.git
+git clone https://github.com/madlyhayhay/edgeproof.git
 cd edgeproof
 python -m venv .venv
 ```
@@ -36,9 +46,12 @@ streamlit run app.py
 
 The dashboard opens in your browser. Python 3.10 or newer.
 
-### Start with the demo markets
+### Start with the examples
 
-Pick **Demo market** in the sidebar. These are invented prices where the
+The landing page has three one-click examples - a real edge, a fake one and
+no edge at all - so you can see a full result before loading anything.
+
+They run on **demo markets**: invented prices where the
 right answer is known in advance, so you can see what each verdict looks like
 before trusting it with your own strategy:
 
@@ -129,11 +142,15 @@ lot, and the trade is either skipped or taken over-sized. The **Account** tab
 counts both, and shows the most leverage any trade would have needed. On small
 accounts these two often decide more than the strategy does.
 
+![The Account tab: equity, drawdown and sizing](docs/images/account-real-edge.png)
+
 ---
 
 ## The verdict
 
 Every run is scored against these gates. All must pass for a **PASS**.
+
+![The gate list for a strategy that passes](docs/images/gates-real-edge.png)
 
 | Gate | What it catches |
 |---|---|

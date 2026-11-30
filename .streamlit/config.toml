@@ -11,3 +11,7 @@ maxUploadSize = 2048
 
 [browser]
 gatherUsageStats = false
+
+[client]
+# Hide Streamlit's developer menu and "Deploy" button - this is an app, not a notebook.
+toolbarMode = "minimal"
