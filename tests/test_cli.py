@@ -5,14 +5,18 @@ import pytest
 from edgeproof.cli import _find_strategy, main
 
 
-def test_demo_then_run(tmp_path):
+def test_demo_then_run(tmp_path, capsys):
     csv = tmp_path / "DEMO.csv"
     main(["demo", "--kind", "random_walk", "--years", "1", "--seed", "2", "--out", str(csv)])
     out = tmp_path / "results"
     main(["run", "--data", str(csv), "--strategy", "donchian", "--tf", "H1",
-          "--spread", "0.01", "--contract", "100", "--leverage", "30",
+          "--spread", "0.01", "--contract", "100", "--leverage", "30", "--file-spread",
           "--draws", "5", "--bootstrap", "200", "--out", str(out)])
+    printed = capsys.readouterr()
+    assert "Parameter check" in printed.out
+    assert "no spread column" in printed.err                 # --file-spread on a file without one
     summary = json.loads((out / "summary.json").read_text())
+    assert len(summary["probes"]["params"]) == 6
     assert summary["verdict"] in {"PASS", "FRAGILE", "FAIL", "NOT ENOUGH TRADES"}
     assert set(summary["gates"]) == set(summary["gate_values"])
     assert (out / "trades.csv").exists() and (out / "gates.csv").exists()

@@ -132,6 +132,60 @@ def test_swap_nights(entry, exit, nights):
     assert engine._nights(ns(entry), ns(exit), 22) == nights
 
 
+def run_spread(bars, signals, spread, market=None, **cfg):
+    sig = bars.copy()
+    sig["atr"] = 1.0
+    return engine.run(sig, bars, pd.DataFrame(signals), market or MarketSpec(),
+                      EngineConfig(**cfg), spread=np.asarray(spread, float))
+
+
+def test_bar_spread_long_pays_the_ask_of_its_fill_bar(bars_factory):
+    bars = bars_factory([(100, 100, 100, 100)] + [FLAT] * 6)
+    spread = [0.1, 0.5, 0.1, 0.1, 0.1, 0.1, 0.1]               # wide on the fill bar only
+    tr = run_spread(bars, {"bar": [0], "direction": [1], "stop": [5.0], "target": [10.0]}, spread)
+    assert tr["entry"].iloc[0] == pytest.approx(101.5)          # not 101.1
+
+
+def test_bar_spread_short_is_stopped_by_a_widened_ask(bars_factory):
+    # short at bid 101, stop 102. Bar 3's bid high is 101.6: a 0.1 spread puts
+    # the ask at 101.7 (safe), the 0.5 it actually had puts it at 102.1 (stopped).
+    rows = [(100, 100, 100, 100), FLAT, FLAT, (101, 101.6, 100.9, 101)] + [FLAT] * 4
+    sig = {"bar": [0], "direction": [-1], "stop": [1.0], "target": [5.0]}
+    steady = run(bars_factory(rows), sig, MarketSpec(spread=0.1), max_hold=6)
+    wide = run_spread(bars_factory(rows), sig, [0.1, 0.1, 0.1, 0.5, 0.1, 0.1, 0.1, 0.1],
+                      max_hold=6)
+    assert steady["exit_reason"].iloc[0] == "time"
+    assert wide["exit_reason"].iloc[0] == "stop"
+    assert wide["r"].iloc[0] == pytest.approx(-1.0)
+
+
+def test_bar_spread_short_pays_the_spread_of_its_exit_bar(bars_factory):
+    # flat at 101: sold at the bid 101, bought back at the ask of the exit bar
+    bars = bars_factory([(100, 100, 100, 100)] + [FLAT] * 6)
+    spread = [0.1, 0.1, 0.1, 0.5, 0.1, 0.1, 0.1]
+    tr = run_spread(bars, {"bar": [0], "direction": [-1], "stop": [1.0], "target": [5.0]},
+                    spread, max_hold=3)                         # exits at bar 3's close
+    assert tr["exit"].iloc[0] == pytest.approx(101.5)
+    assert tr["r"].iloc[0] == pytest.approx(-0.5)
+    assert tr["cost_r"].iloc[0] == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("price_is", ["bid", "mid"])
+def test_a_constant_bar_spread_matches_the_constant_spread(bars_factory, price_is):
+    rng = np.random.default_rng(3)
+    close = 100 + np.cumsum(rng.normal(0, 0.3, 400))
+    rows = [(c, c + abs(e), c - abs(f), c) for c, e, f in zip(close, rng.normal(0, .2, 400),
+                                                              rng.normal(0, .2, 400))]
+    bars = bars_factory(rows)
+    sig = {"bar": list(range(0, 380, 20)), "direction": [1 if k % 2 else -1 for k in range(19)],
+           "stop": [1.0] * 19, "target": [1.5] * 19}
+    m = MarketSpec(spread=0.3, slippage=0.01, price_is=price_is)
+    a = run(bars, sig, m, max_hold=15)
+    b = run_spread(bars, sig, np.full(len(bars), 0.3), m, max_hold=15)
+    assert len(a) > 5
+    pd.testing.assert_frame_equal(a, b)
+
+
 def test_no_signals_gives_the_same_columns_as_a_run_that_traded(bars_factory):
     bars = bars_factory([(100, 100, 100, 100)] + [FLAT] * 6)
     none = run(bars, {"bar": [], "direction": []})

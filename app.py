@@ -113,7 +113,7 @@ _SPEC_FIELDS = [f.name for f in fields(MarketSpec) if f.name != "symbol"]
 def _state_value(spec: MarketSpec, f: str):
     # number_input refuses an int in session state next to float bounds
     v = getattr(spec, f)
-    return v if isinstance(v, str) else float(v)
+    return v if isinstance(v, (str, bool)) else float(v)
 
 
 def _apply_preset(sym: str) -> None:
@@ -238,6 +238,15 @@ if symbols:
                     help="Units per 1.0 lot: FX 100,000, gold 100 oz, most index CFDs 1.")
     c2.selectbox("Prices are", ["bid", "mid"], key=k + "price_is",
                  help="MT4/MT5 exports are bid prices. Most other vendors are bid or mid.")
+    d_sym = next((d for d in datasets if d.symbol == sym), None)
+    if d_sym is not None and "spread" in d_sym.bars:
+        rs = d_sym.report
+        st.sidebar.checkbox(
+            "Use the file's spread, bar by bar", key=k + "use_file_spread",
+            help=f"This file records each bar's spread (read as {rs.spread_unit}: median "
+                 f"{rs.spread_median:.6g}, 1% of bars wider than {rs.spread_p99:.6g}). Spreads "
+                 "widen at the daily rollover and around news. With this on, every fill and "
+                 "every stop pays the spread of its own bar, and the Spread above is the minimum.")
     with st.sidebar.expander("Lots, swap & currency"):
         a, b = st.columns(2)
         a.number_input("Min lot", min_value=0.0001, format="%.4g", key=k + "min_lot")
@@ -490,7 +499,10 @@ def _exports(result: dict) -> dict:
 
 
 files = _exports(result)
-d1, d2, d3, d4, _ = st.columns([1.1, 1.1, 1, 1, 2.2])
+try:                                   # one tight row of buttons (Streamlit 1.46+)
+    d1 = d2 = d3 = d4 = st.container(horizontal=True, gap="small")
+except TypeError:
+    d1, d2, d3, d4, _ = st.columns([1.15, 1.3, 1.0, 1.05, 6.0])
 if files["report"] is not None:
     d1.download_button("Report (HTML)", files["report"], "edgeproof-report.html", "text/html",
                        key="dl_report", help="Verdict, gates, account results and charts in one "
@@ -587,7 +599,8 @@ with t_trades:
             st.markdown("**By side**")
             table(side.rename(columns={"size": "trades", "mean": "mean R"}).round(3))
     show = report.trades_frame(res)
-    table(show.round(4), hide_index=True, height=420)
+    table(show.round({c: 4 for c in show.select_dtypes("number").columns}),
+          hide_index=True, height=420)
 
 with t_robust:
     p = res.probes
@@ -605,6 +618,12 @@ with t_robust:
             labels.append("limit: penetrate")
             vals.append(p["limit_fill"])
         chart(plots.bars(labels, vals, "Costs and fills"))
+    if p.get("params"):
+        chart(plots.param_check(p["params"], res.mean_r, p.get("param_nudge")))
+        st.markdown('<p class="ep-note">A real effect is a broad hill: nudging a setting a '
+                    'little barely moves the result. A rule tuned to this history is a spike - '
+                    'move one setting slightly and the profit is gone.</p>',
+                    unsafe_allow_html=True)
     if len(res.yearly):
         y = res.yearly.reset_index()
         chart(plots.bars([str(v) for v in y["year"]], list(y["mean_r"]), "By calendar year"))

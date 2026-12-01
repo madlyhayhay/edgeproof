@@ -57,6 +57,59 @@ def test_planted_edge_passes():
     v = evaluate([make_demo("momentum", seed=1)], DonchianBreakout(), "H1",
                  MARKET, EngineConfig(), FAST)
     assert v.verdict == "PASS", v.reasons
+    # a real effect is a broad hill: every nudged setting still makes money
+    checked = v.probes["params"]
+    assert {x["param"] for x in checked} == {"lookback", "stop_atr", "target_r"}
+    assert len(checked) == 6 and all(x["mean_r"] > 0 for x in checked)
+    assert not any("setting" in note for note in v.notes)
+
+
+def test_nudged_values():
+    from edgeproof.validate import nudged_values, tunable_params
+    from edgeproof.strategies.builtin import RandomEntry
+    lookback = DonchianBreakout.params[0]
+    assert nudged_values(lookback, 20, 0.2) == [16, 24]
+    assert nudged_values(lookback, 2, 0.2) == [3]            # at least one step, kept >= min
+    target = DonchianBreakout.params[3]
+    assert nudged_values(target, 0.0, 0.2) == []             # 0 means "no target"
+    assert [p.name for p in tunable_params(RandomEntry())] == ["probability", "stop_atr",
+                                                               "target_r"]   # no seed
+
+
+def _with_spread(d, spread):
+    from edgeproof.data import PriceData
+    bars = d.bars.copy()
+    bars["spread"] = spread
+    return PriceData(d.symbol, bars, d.report)
+
+
+def test_file_spread_is_a_floor_and_matches_a_constant_spread():
+    from dataclasses import replace
+
+    from edgeproof.validate import bar_spread
+    d = make_demo("momentum", years=1, seed=1)
+    on = replace(MARKET, use_file_spread=True)
+    assert bar_spread(d, on) is None                                  # no column, no change
+    low = _with_spread(d, 0.001)
+    assert np.allclose(bar_spread(low, on), MARKET.spread)            # entered spread is the floor
+    cfg = ValidationConfig(control_draws=5, bootstrap_reps=200, run_probes=False)
+    same = evaluate([_with_spread(d, MARKET.spread)], DonchianBreakout(), "H1", on,
+                    EngineConfig(), cfg)
+    base = evaluate([d], DonchianBreakout(), "H1", MARKET, EngineConfig(), cfg)
+    pd.testing.assert_frame_equal(same.trades, base.trades)
+
+
+def test_a_rollover_spread_costs_money():
+    from dataclasses import replace
+    d = make_demo("momentum", years=1, seed=1)
+    hour = d.bars.index.hour
+    wide = _with_spread(d, np.where((hour >= 21) & (hour < 23), 0.20, MARKET.spread))
+    cfg = ValidationConfig(control_draws=5, bootstrap_reps=200, run_probes=False)
+    base = evaluate([wide], DonchianBreakout(), "M15", MARKET, EngineConfig(), cfg)
+    real = evaluate([wide], DonchianBreakout(), "M15", replace(MARKET, use_file_spread=True),
+                    EngineConfig(), cfg)
+    assert real.mean_r < base.mean_r
+    assert real.trades["cost_r"].max() > base.trades["cost_r"].max()
 
 
 def test_several_markets_add_the_cross_market_gate():

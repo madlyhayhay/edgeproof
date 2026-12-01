@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+Both additions are opt-in or informational: with default settings every
+verdict, gate value and trade is identical to 0.2.0 (checked trade by trade
+against the 0.1.0 engine, bid and mid prices, market and limit orders, raw and
+drift-free).
+
+### Added
+
+- **The spread of every bar, from your file.** MT5 exports record each bar's
+  spread, which widens sharply at the daily rollover and around news; it used
+  to be loaded and ignored. Turn on *Use the file's spread* in the dashboard
+  (`--file-spread` on the command line) and every fill and every stop/target
+  trigger uses the spread of its own bar - a short stopped at the rollover
+  pays the rollover's ask. The spread you enter stays as the minimum, so a file
+  that under-records spread can never make trading look cheaper than you said.
+  MetaTrader's whole-number points are converted using the prices' decimals
+  (gold 20 -> 0.20, EURUSD 8 -> 0.00008), and the Data tab shows how the column
+  was read. The doubled-cost probe doubles the per-bar spread too.
+- **Parameter check.** Every numeric setting is moved 20% down and up and the
+  backtest re-run: a real effect is a broad hill, a tuned one a spike. Shown as
+  a chart in the Robustness tab and the HTML report, printed by the command
+  line, stored in `summary.json`, with a note when a nudge loses more than half
+  the result. Informational until it is calibrated; `--param-nudge 0` (or
+  `ValidationConfig(param_nudge=0)`) turns it off.
+- **Dashboard tests.** `tests/test_app.py` runs the dashboard headless with
+  Streamlit's test harness: the landing page, an example result with its four
+  downloads, and the stale-result notice. The dashboard had no tests before.
+- README screenshots retaken for the current dashboard.
+
+### Fixed
+
+- The trades table no longer warns under pandas 3 (it rounded the date
+  columns along with the numbers).
+- The download buttons sit in one tight row instead of spread across the page.
+
 ## 0.2.0
 
 No gate was loosened or tightened: on the same data and seed, every verdict,

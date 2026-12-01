@@ -35,6 +35,9 @@ class MarketSpec:
     quote_to_account: float = 1.0
     #: What the data's prices are: "bid" (MT4/MT5 exports) or "mid".
     price_is: str = "bid"
+    #: Use the spread recorded for each bar in the price file (MT5 exports have
+    #: one), with ``spread`` as the minimum. Ignored when the file has none.
+    use_file_spread: bool = False
 
     # ------------------------------------------------------------ derived
     def per_unit(self, amount_per_lot: float) -> float:

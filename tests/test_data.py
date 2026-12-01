@@ -23,6 +23,21 @@ def test_mt5_export_in_broker_time(tmp_path):
     assert "spread" in d.bars
 
 
+@pytest.mark.parametrize("close, spread, expect, unit", [
+    ("2063.10", "20", 0.20, "points of 0.01"),           # gold: 20 points = 20 cents
+    ("1.10010", "8", 0.00008, "points of 1e-05"),        # EURUSD: 8 points = 0.8 pips
+    ("2063.10", "0.25", 0.25, "price units"),            # already a price: left alone
+])
+def test_spread_column_is_converted_to_price_units(tmp_path, close, spread, expect, unit):
+    text = ("<DATE>\t<TIME>\t<OPEN>\t<HIGH>\t<LOW>\t<CLOSE>\t<TICKVOL>\t<VOL>\t<SPREAD>\n"
+            f"2024.01.02\t00:00:00\t{close}\t{close}\t{close}\t{close}\t1\t0\t{spread}\n"
+            f"2024.01.02\t00:01:00\t{close}\t{close}\t{close}\t{close}\t1\t0\t{spread}\n")
+    d = load(tmp_path, "X.csv", text)
+    assert d.bars["spread"].iloc[0] == pytest.approx(expect)
+    assert d.report.spread_unit == unit
+    assert "spread column read as" in d.report.summary()
+
+
 def test_ny_plus_7_follows_us_daylight_saving():
     summer = to_utc(pd.DatetimeIndex(["2024-07-02 00:00"]), "NY+7")
     assert summer[0] == pd.Timestamp("2024-07-01 21:00", tz="UTC")   # EDT: UTC-4

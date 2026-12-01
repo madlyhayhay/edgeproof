@@ -59,6 +59,9 @@ class ValidationConfig:
     cost_mult: float = 2.0
     run_drift_free: bool = True
     run_probes: bool = True
+    #: Parameter check: each numeric setting moved this fraction down and up
+    #: (0 = off). Informational - it adds a note, never changes the verdict.
+    param_nudge: float = 0.2
     seed: int = 7
 
 
@@ -197,6 +200,17 @@ def _stack(frames: list[pd.DataFrame]) -> pd.DataFrame:
     return out
 
 
+def bar_spread(data: PriceData, market: MarketSpec, mult: float = 1.0) -> np.ndarray | None:
+    """The spread of every base bar, when ``market`` is set to use the file's.
+
+    The larger of the file's spread and the spread entered, so the entered value
+    is a floor: a file that under-records the spread can never make trading
+    cheaper than you said it is. None means the constant spread."""
+    if not market.use_file_spread or "spread" not in data.bars:
+        return None
+    return np.fmax(data.bars["spread"].to_numpy(float), market.spread) * mult
+
+
 @dataclass
 class _Prepared:
     data: PriceData
@@ -204,6 +218,7 @@ class _Prepared:
     sig: pd.DataFrame
     signals: pd.DataFrame
     trades: pd.DataFrame
+    spread: np.ndarray | None = None
 
 
 def prepare(data: PriceData, strategy: Strategy, timeframe: str) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -222,9 +237,67 @@ def run_backtest(data: PriceData, strategy: Strategy, timeframe: str, market: Ma
                  cfg: EngineConfig | None = None) -> pd.DataFrame:
     """Plain backtest, no validation. One row per trade."""
     sig, signals = prepare(data, strategy, timeframe)
-    tr = engine.run(sig, data.bars, signals, market, cfg)
+    tr = engine.run(sig, data.bars, signals, market, cfg, spread=bar_spread(data, market))
     tr.insert(0, "symbol", data.symbol)
     return tr
+
+
+#: Parameters that are not settings of the rule and are never nudged.
+_NOT_TUNED = {"seed", "random_seed"}
+
+
+def tunable_params(strategy: Strategy) -> list:
+    """The numeric settings a parameter check nudges: no switches, no lists of
+    choices, no random seeds."""
+    return [p for p in strategy.params
+            if p.choices is None and not isinstance(p.default, bool)
+            and isinstance(p.default, (int, float)) and p.name.lower() not in _NOT_TUNED]
+
+
+def nudged_values(p, value, frac: float) -> list:
+    """``value`` moved down and up by ``frac`` (at least one step for whole
+    numbers), kept inside the parameter's range."""
+    out = []
+    if isinstance(p.default, float) and value == 0:
+        return out                                    # 0 usually means "off"
+    for sign in (-1, 1):
+        if isinstance(p.default, int):
+            w = value + sign * max(1, int(round(abs(value) * frac)))
+        else:
+            w = value * (1 + sign * frac)
+        if p.min is not None:
+            w = max(w, p.min)
+        if p.max is not None:
+            w = min(w, p.max)
+        w = int(round(w)) if isinstance(p.default, int) else float(w)
+        if w != value and w not in out:
+            out.append(w)
+    return out
+
+
+def parameter_check(prepared: list[_Prepared], strategy: Strategy, cfg: EngineConfig,
+                    frac: float, tick: Callable[[str], None] = lambda m: None) -> list[dict]:
+    """The same backtest with each numeric setting nudged by ``frac`` either way.
+
+    A real effect is a broad hill: lookback 16 and 24 do about as well as 20. A
+    rule tuned on this history is a spike - move one setting a little and the
+    profit is gone. Plain backtests, no gates: this is about the shape around
+    the chosen settings, not about any one run."""
+    rows = []
+    for p in tunable_params(strategy):
+        v = strategy.values[p.name]
+        for w in nudged_values(p, v, frac):
+            try:
+                s = type(strategy)(**{**strategy.values, p.name: w})
+                parts = [engine.run(q.sig, q.data.bars, s.generate(q.sig), q.market, cfg,
+                                    spread=q.spread)["r"].to_numpy(float) for q in prepared]
+            except Exception:  # noqa: BLE001 - a setting the rule cannot run with is skipped
+                continue
+            r = np.concatenate(parts) if parts else np.array([])
+            rows.append(dict(param=p.name, base=v, value=w, trades=int(len(r)),
+                             mean_r=float(r.mean()) if len(r) else float("nan")))
+        tick(f"parameter check: {p.name}")
+    return rows
 
 
 # ---------------------------------------------------------------- main entry
@@ -240,8 +313,10 @@ def evaluate(datasets: list[PriceData], strategy: Strategy, timeframe: str,
     if isinstance(markets, MarketSpec):
         markets = {d.symbol: markets for d in datasets}
 
+    check_params = vcfg.run_probes and vcfg.param_nudge > 0
     steps = len(datasets) * (2 + (1 if vcfg.run_drift_free else 0)
-                             + (len(vcfg.delays) + 2 if vcfg.run_probes else 0)) + 2
+                             + (len(vcfg.delays) + 2 if vcfg.run_probes else 0)) + 2 \
+        + (len(tunable_params(strategy)) if check_params else 0)
     done = 0
 
     def tick(msg: str) -> None:
@@ -253,9 +328,11 @@ def evaluate(datasets: list[PriceData], strategy: Strategy, timeframe: str,
     for d in datasets:
         tick(f"{d.symbol}: generating signals")
         sig, signals = prepare(d, strategy, timeframe)
-        tr = engine.run(sig, d.bars, signals, markets[d.symbol], cfg)
+        m = markets[d.symbol]
+        spread = bar_spread(d, m)
+        tr = engine.run(sig, d.bars, signals, m, cfg, spread=spread)
         tr.insert(0, "symbol", d.symbol)
-        prepared.append(_Prepared(d, markets[d.symbol], sig, signals, tr))
+        prepared.append(_Prepared(d, m, sig, signals, tr, spread))
         tick(f"{d.symbol}: {len(tr)} trades")
 
     look_ok, look_msg = (lookahead_check(strategy, prepared[0].sig) if prepared
@@ -277,8 +354,10 @@ def evaluate(datasets: list[PriceData], strategy: Strategy, timeframe: str,
     for p in prepared:
         if len(p.trades):
             up = np.ones(len(p.trades), int)
-            both_ways.append((engine.replay(p.data.bars, p.trades, up, p.market, cfg),
-                              engine.replay(p.data.bars, p.trades, -up, p.market, cfg)))
+            both_ways.append((engine.replay(p.data.bars, p.trades, up, p.market, cfg,
+                                            spread=p.spread),
+                              engine.replay(p.data.bars, p.trades, -up, p.market, cfg,
+                                            spread=p.spread)))
         else:
             both_ways.append(None)
     control_means = np.array([])
@@ -303,7 +382,8 @@ def evaluate(datasets: list[PriceData], strategy: Strategy, timeframe: str,
         for p, bw in zip(prepared, both_ways):
             bars_d, scale = detrend_yearly(p.data.bars)
             sig_d = add_atr(resample(bars_d, timeframe))
-            tr_d = engine.run(sig_d, bars_d, strategy.generate(sig_d), p.market, cfg, scale=scale)
+            tr_d = engine.run(sig_d, bars_d, strategy.generate(sig_d), p.market, cfg, scale=scale,
+                              spread=p.spread)
             tr_d.insert(0, "symbol", p.data.symbol)
             parts.append(tr_d)
             # Calibration: on the SAME fills, always-long minus always-short is
@@ -314,32 +394,40 @@ def evaluate(datasets: list[PriceData], strategy: Strategy, timeframe: str,
                 detr_gap = float("nan")
                 if len(tr_d) >= 10:
                     upd = np.ones(len(tr_d), int)
-                    detr_gap = np.nanmean(engine.replay(bars_d, tr_d, upd, p.market, cfg, scale)) \
-                        - np.nanmean(engine.replay(bars_d, tr_d, -upd, p.market, cfg, scale))
+                    detr_gap = np.nanmean(engine.replay(bars_d, tr_d, upd, p.market, cfg, scale,
+                                                        p.spread)) \
+                        - np.nanmean(engine.replay(bars_d, tr_d, -upd, p.market, cfg, scale,
+                                                   p.spread))
                 drift_diag[p.data.symbol] = (float(raw_gap), float(detr_gap))
             tick(f"{p.data.symbol}: drift-free re-run")
         detr = _stack(parts).sort_values("entry_time").reset_index(drop=True)
 
     # ---- probes
-    probes: dict = {"delay": {}, "cost": None, "limit_fill": None, "drift_long_minus_short": drift_diag}
+    probes: dict = {"delay": {}, "cost": None, "limit_fill": None,
+                    "drift_long_minus_short": drift_diag, "params": []}
     if vcfg.run_probes and n:
         for k in vcfg.delays:
-            rr = [engine.run(p.sig, p.data.bars, p.signals, p.market, replace(cfg, delay=k))["r"]
-                  for p in prepared]
+            rr = [engine.run(p.sig, p.data.bars, p.signals, p.market, replace(cfg, delay=k),
+                             spread=p.spread)["r"] for p in prepared]
             vals = pd.concat(rr).to_numpy(float) if rr else np.array([])
             probes["delay"][k] = float(np.mean(vals)) if len(vals) else np.nan
             tick(f"entry delay +{k}")
-        rr = [engine.run(p.sig, p.data.bars, p.signals, p.market.scaled(vcfg.cost_mult), cfg)["r"]
+        rr = [engine.run(p.sig, p.data.bars, p.signals, p.market.scaled(vcfg.cost_mult), cfg,
+                         spread=bar_spread(p.data, p.market, vcfg.cost_mult))["r"]
               for p in prepared]
         vals = pd.concat(rr).to_numpy(float) if rr else np.array([])
         probes["cost"] = float(np.mean(vals)) if len(vals) else np.nan
         tick(f"costs x{vcfg.cost_mult:g}")
         if (trades["order"] == "limit").any():
             rr = [engine.run(p.sig, p.data.bars, p.signals, p.market,
-                             replace(cfg, limit_fill="penetrate"))["r"] for p in prepared]
+                             replace(cfg, limit_fill="penetrate"), spread=p.spread)["r"]
+                  for p in prepared]
             vals = pd.concat(rr).to_numpy(float) if rr else np.array([])
             probes["limit_fill"] = float(np.mean(vals)) if len(vals) else np.nan
         tick("limit-fill probe")
+        if check_params:
+            probes["params"] = parameter_check(prepared, strategy, cfg, vcfg.param_nudge, tick)
+            probes["param_nudge"] = vcfg.param_nudge
 
     say(1.0, "scoring")
     probes["lookahead"] = (look_ok, look_msg)
@@ -503,6 +591,18 @@ def _score(trades, detr, control_means, probes, prepared, vcfg, rng, notes) -> V
         notes.append(f"{amb:.0%} of trades had a bar containing both the stop and the target "
                      "(counted as losses). Finer data would give a more reliable answer.")
     probes["ambiguous_share"] = amb
+    # Informational for now: a note, not a FRAGILE warning, until its false-alarm
+    # rate on the demo markets has been measured like the gates'.
+    pc = probes.get("params") or []
+    weak = [x for x in pc if n and mean > 0 and np.isfinite(x["mean_r"])
+            and x["mean_r"] < 0.5 * mean]
+    if weak:
+        worst = min(weak, key=lambda x: x["mean_r"])
+        notes.append(
+            f"Moving one setting by {vcfg.param_nudge:.0%} loses more than half the result in "
+            f"{len(weak)} of {len(pc)} tries - worst: {worst['param']} {worst['base']:g} -> "
+            f"{worst['value']:g} gives {worst['mean_r']:+.3f} R. A real effect rarely hangs on one "
+            "exact setting; this one may be tuned to the history.")
 
     failed = [g for g in gates if g.passed is False]
     if n < vcfg.min_trades:

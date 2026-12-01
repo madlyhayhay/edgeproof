@@ -8,7 +8,9 @@ THE FILL RULES - each one exists because ignoring it has produced a fake edge.
 2. Longs buy the ask and sell the bid; shorts the reverse. The data is treated
    as bid (MT4/MT5 exports) or mid, and the spread you enter is applied on
    every fill and every stop/target trigger. A short's stop is hit when the ASK
-   reaches it, not the bid.
+   reaches it, not the bid. With a per-bar spread (an MT5 export's spread
+   column), each fill and each trigger uses the spread of its own bar - so a
+   short stopped out at the rollover pays the rollover's spread.
 3. Stops, targets and limit orders are resolved on the finest bars loaded, bar
    by bar. If a single bar contains both the stop and the target, the STOP is
    assumed to have come first. The count of such bars is reported, because it
@@ -87,6 +89,33 @@ class _Ctx:
     market: MarketSpec
     cfg: EngineConfig
     scale: np.ndarray | None
+    #: Bid and ask offsets to add to a data price: floats for a constant spread,
+    #: one value per base bar when the spread varies bar by bar.
+    bo: float | np.ndarray = 0.0
+    ao: float | np.ndarray = 0.0
+
+
+def _ctx(base: pd.DataFrame, market: MarketSpec, cfg: EngineConfig,
+         scale: np.ndarray | None, spread: np.ndarray | None) -> _Ctx:
+    t, o, h, l, c, step = _arrays(base)
+    if spread is None:
+        bo, ao = market.offsets()
+    else:
+        s = np.asarray(spread, float)
+        if len(s) != len(t):
+            raise ValueError(f"spread has {len(s):,} values for {len(t):,} bars")
+        bo, ao = (-s / 2, s / 2) if market.price_is == "mid" else (0.0, s)
+    return _Ctx(t, o, h, l, c, step, market, cfg, scale, bo, ao)
+
+
+def _at(x: float | np.ndarray, i: int) -> float:
+    """An offset on bar ``i``."""
+    return float(x[i]) if isinstance(x, np.ndarray) else x
+
+
+def _seg(x: float | np.ndarray, j: int, k: int) -> float | np.ndarray:
+    """Offsets on bars ``j`` to ``k - 1`` (a float broadcasts over them)."""
+    return x[j:k] if isinstance(x, np.ndarray) else x
 
 
 def _arrays(base: pd.DataFrame) -> tuple:
@@ -117,22 +146,23 @@ def _resolve(ctx: _Ctx, fill_idx: int, end_idx: int, d: int, ref: float, is_limi
     """Enter at ``fill_idx`` in direction ``d`` and walk forward to the exit."""
     m = ctx.market
     sc = float(ctx.scale[fill_idx]) if ctx.scale is not None else 1.0
-    bid_off, ask_off = m.offsets()
-    bid_off, ask_off = bid_off * sc, ask_off * sc
+    bid_in, ask_in = _at(ctx.bo, fill_idx) * sc, _at(ctx.ao, fill_idx) * sc
     slip = m.slippage * sc
     comm = m.per_unit(m.commission_per_lot) * sc
 
     long = d > 0
     if is_limit:
-        entry = ref + (ask_off if long else bid_off)
+        entry = ref + (ask_in if long else bid_in)
     else:
-        entry = ref + (ask_off + slip if long else bid_off - slip)
+        entry = ref + (ask_in + slip if long else bid_in - slip)
     if not (np.isfinite(sd) and sd > 0):
         return None
     stop = entry - sd if long else entry + sd
     has_t = np.isfinite(td) and td > 0
     tgt = (entry + td if long else entry - td) if has_t else np.nan
-    off = bid_off if long else ask_off
+    # a long's exits trade on the bid, a short's on the ask - bar by bar when the
+    # spread varies, so a short is stopped by the ask of the bar it happens on
+    off = ctx.bo if long else ctx.ao
 
     o, h, l, c = ctx.o, ctx.h, ctx.l, ctx.c
     j = fill_idx
@@ -142,8 +172,9 @@ def _resolve(ctx: _Ctx, fill_idx: int, end_idx: int, d: int, ref: float, is_limi
     ambiguous = False
     while j <= end_idx:
         k = min(j + _CHUNK, end_idx + 1)
-        hh = h[j:k] + off
-        ll = l[j:k] + off
+        off_jk = _seg(off, j, k) * sc
+        hh = h[j:k] + off_jk
+        ll = l[j:k] + off_jk
         if long:
             sh = ll <= stop
             th = hh >= tgt if has_t else np.zeros(k - j, bool)
@@ -161,7 +192,7 @@ def _resolve(ctx: _Ctx, fill_idx: int, end_idx: int, d: int, ref: float, is_limi
             ambiguous = t0 == s0
             # A bar that OPENS beyond the stop fills at that open (a gap), which
             # also covers a stop tighter than the spread: stopped at once.
-            op = o[exit_idx] + off
+            op = o[exit_idx] + _at(off, exit_idx) * sc
             exit_px = (min(stop, op) - slip) if long else (max(stop, op) + slip)
             reason = "stop"
             break
@@ -173,7 +204,7 @@ def _resolve(ctx: _Ctx, fill_idx: int, end_idx: int, d: int, ref: float, is_limi
         j = k
     if not reason:
         exit_idx = end_idx
-        exit_px = c[end_idx] + off + (-slip if long else slip)
+        exit_px = c[end_idx] + _at(off, end_idx) * sc + (-slip if long else slip)
         reason = "time" if end_idx < len(c) - 1 else "end"
 
     entry_ns = int(ctx.t[fill_idx])
@@ -182,8 +213,9 @@ def _resolve(ctx: _Ctx, fill_idx: int, end_idx: int, d: int, ref: float, is_limi
     swap = m.per_unit(m.swap_long if long else m.swap_short) * sc * nights
     gross = (exit_px - entry) * d
     r = (gross - comm + swap) / sd
-    seg_h = h[fill_idx:exit_idx + 1] + off
-    seg_l = l[fill_idx:exit_idx + 1] + off
+    off_trade = _seg(off, fill_idx, exit_idx + 1) * sc
+    seg_h = h[fill_idx:exit_idx + 1] + off_trade
+    seg_l = l[fill_idx:exit_idx + 1] + off_trade
     if long:
         mfe = (seg_h.max() - entry) / sd
         mae = (seg_l.min() - entry) / sd
@@ -191,7 +223,12 @@ def _resolve(ctx: _Ctx, fill_idx: int, end_idx: int, d: int, ref: float, is_limi
         mfe = (entry - seg_l.min()) / sd
         mae = (entry - seg_h.max()) / sd
     slip_paid = (0.0 if is_limit else slip) + (0.0 if reason == "target" else slip)
-    cost = ((ask_off - bid_off) + comm + slip_paid - swap) / sd
+    # spread paid: a long buys the entry bar's ask and sells the exit bar's bid
+    if long:
+        spread_paid = ask_in - _at(ctx.bo, exit_idx) * sc
+    else:
+        spread_paid = _at(ctx.ao, exit_idx) * sc - bid_in
+    cost = (spread_paid + comm + slip_paid - swap) / sd
     return dict(entry=entry, exit=exit_px, exit_idx=exit_idx, exit_ns=exit_ns, r=r,
                 exit_reason=reason, nights=nights, ambiguous=ambiguous,
                 mfe_r=mfe, mae_r=mae, cost_r=cost)
@@ -213,17 +250,19 @@ def _normalise_signals(sig: pd.DataFrame, cfg: EngineConfig) -> pd.DataFrame:
 
 def run(signal_bars: pd.DataFrame, base: pd.DataFrame, signals: pd.DataFrame,
         market: MarketSpec, cfg: EngineConfig | None = None,
-        scale: np.ndarray | None = None) -> pd.DataFrame:
+        scale: np.ndarray | None = None, spread: np.ndarray | None = None) -> pd.DataFrame:
     """Simulate the strategy's signals. Returns one row per trade taken.
 
     ``signal_bars`` are the bars the strategy saw (strategy timeframe, with
     ``atr``); ``base`` are the finest bars available, used to resolve fills and
     exits. ``scale`` multiplies every cost per base bar - used on a detrended
-    copy of the market so costs stay the same fraction of price.
+    copy of the market so costs stay the same fraction of price. ``spread``, one
+    value per base bar in price units, replaces the market's constant spread:
+    every fill and every stop/target trigger then uses the spread of its own bar.
     """
     cfg = cfg or EngineConfig()
-    t, o, h, l, c, step = _arrays(base)
-    ctx = _Ctx(t, o, h, l, c, step, market, cfg, scale)
+    ctx = _ctx(base, market, cfg, scale, spread)
+    t, o, h, l = ctx.t, ctx.o, ctx.h, ctx.l
     n_base = len(t)
     if n_base < 2 or signals is None or not len(signals):
         # Same columns as a run that traded: a market where the strategy never
@@ -233,7 +272,6 @@ def run(signal_bars: pd.DataFrame, base: pd.DataFrame, signals: pd.DataFrame,
     sig_t = pd.DatetimeIndex(signal_bars.index).as_unit("ns").asi8
     n_sig = len(sig_t)
     atr = signal_bars["atr"].to_numpy(float) if "atr" in signal_bars else np.full(n_sig, np.nan)
-    bid_off, ask_off = market.offsets()
     s = _normalise_signals(signals, cfg)
 
     rows = []
@@ -248,7 +286,7 @@ def run(signal_bars: pd.DataFrame, base: pd.DataFrame, signals: pd.DataFrame,
         if a >= n_base or a <= busy:
             continue
         sc = float(scale[a]) if scale is not None else 1.0
-        bo, ao, sl = bid_off * sc, ask_off * sc, market.slippage * sc
+        sl = market.slippage * sc
         is_limit = row.order == "limit"
         if is_limit:
             price = float(row.price)
@@ -263,23 +301,25 @@ def run(signal_bars: pd.DataFrame, base: pd.DataFrame, signals: pd.DataFrame,
             pen = cfg.penetrate_atr * atr[i] if (cfg.limit_fill == "penetrate"
                                                 and np.isfinite(atr[i])) else 0.0
             if d > 0:     # buy limit: the ask must come down to the price
-                hit = np.flatnonzero(l[a:v_end] + ao <= price - pen)
+                hit = np.flatnonzero(l[a:v_end] + _seg(ctx.ao, a, v_end) * sc <= price - pen)
             else:         # sell limit: the bid must come up to the price
-                hit = np.flatnonzero(h[a:v_end] + bo >= price + pen)
+                hit = np.flatnonzero(h[a:v_end] + _seg(ctx.bo, a, v_end) * sc >= price + pen)
             if not len(hit):
                 continue
             fill_idx = a + int(hit[0])
             # a bar that opens beyond the limit fills at the (better) open
             if d > 0:
+                ao = _at(ctx.ao, fill_idx) * sc
                 fill_px = min(price, o[fill_idx] + ao)
                 ref = fill_px - ao
             else:
+                bo = _at(ctx.bo, fill_idx) * sc
                 fill_px = max(price, o[fill_idx] + bo)
                 ref = fill_px - bo
         else:
             fill_idx = a
             ref = o[fill_idx]
-            fill_px = ref + (ao + sl if d > 0 else bo - sl)
+            fill_px = ref + (_at(ctx.ao, a) * sc + sl if d > 0 else _at(ctx.bo, a) * sc - sl)
 
         # stop / target distances measured from the actual fill
         if np.isfinite(row.stop_price):
@@ -325,7 +365,7 @@ def run(signal_bars: pd.DataFrame, base: pd.DataFrame, signals: pd.DataFrame,
 
 def replay(base: pd.DataFrame, trades: pd.DataFrame, directions: np.ndarray,
            market: MarketSpec, cfg: EngineConfig | None = None,
-           scale: np.ndarray | None = None) -> np.ndarray:
+           scale: np.ndarray | None = None, spread: np.ndarray | None = None) -> np.ndarray:
     """Re-run the SAME fills with different directions. Returns R per trade.
 
     This is the matched control: identical entry bars, entry levels and bracket
@@ -336,8 +376,7 @@ def replay(base: pd.DataFrame, trades: pd.DataFrame, directions: np.ndarray,
     cfg = cfg or EngineConfig()
     if trades is None or not len(trades):
         return np.array([])
-    t, o, h, l, c, step = _arrays(base)
-    ctx = _Ctx(t, o, h, l, c, step, market, cfg, scale)
+    ctx = _ctx(base, market, cfg, scale, spread)
     out = np.full(len(trades), np.nan)
     for k, tr in enumerate(trades.itertuples(index=False)):
         res = _resolve(ctx, int(tr.fill_idx), int(tr.end_idx), int(directions[k]),

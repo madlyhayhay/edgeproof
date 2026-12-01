@@ -120,6 +120,15 @@ def bars(labels: list[str], values: list[float], title: str, ref: float | None =
     return _layout(fig, title, height=300, yaxis=yaxis)
 
 
+def param_check(rows: list[dict], base: float, frac: float | None = None):
+    """The parameter check: the result as set, then with each setting nudged.
+    A real effect is a broad hill - the bars stay near the dotted line."""
+    labels = ["as set"] + [f"{x['param']} {x['value']:g}" for x in rows]
+    values = [base] + [x["mean_r"] for x in rows]
+    title = f"Each setting moved {frac:.0%} either way" if frac else "Each setting nudged"
+    return bars(labels, values, title, ref=base)
+
+
 def price(bars_df: pd.DataFrame, title: str = "", max_points: int = 3000):
     import plotly.graph_objects as go
 

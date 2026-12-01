@@ -95,9 +95,12 @@ def _account_rows(accounts: dict) -> str:
 def _market_rows(markets: dict) -> str:
     keys = ["spread", "commission_per_lot", "slippage", "swap_long", "swap_short",
             "contract_size", "leverage", "min_lot", "lot_step", "max_lot",
-            "quote_to_account", "price_is"]
+            "quote_to_account", "price_is", "use_file_spread"]
+
     def cell(v) -> str:
-        return f"<td class='num'>{html.escape(v if isinstance(v, str) else format(v, 'g'))}</td>"
+        text = v if isinstance(v, str) else ("yes" if v else "no") if isinstance(v, bool) \
+            else format(v, "g")
+        return f"<td class='num'>{html.escape(text)}</td>"
 
     head = "".join(f"<th>{k.replace('_', ' ')}</th>" for k in keys)
     body = "".join(f"<tr><td>{html.escape(str(s))}</td>"
@@ -120,6 +123,9 @@ def html_report(res, accounts: dict, strategy: str, timeframe: str,
     if delay:
         figs.append(plots.bars(["on time"] + [f"+{k} bar" for k in delay],
                                [res.mean_r] + list(delay.values()), "Entering late"))
+    if res.probes.get("params"):
+        figs.append(plots.param_check(res.probes["params"], res.mean_r,
+                                      res.probes.get("param_nudge")))
     if len(res.yearly):
         y = res.yearly.reset_index()
         figs.append(plots.bars([str(v) for v in y["year"]], list(y["mean_r"]), "By calendar year"))

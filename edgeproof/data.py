@@ -86,6 +86,11 @@ class LoadReport:
     timeframe_minutes: float = float("nan")
     largest_gaps: list[tuple[pd.Timestamp, pd.Timedelta]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    #: How the file's spread column was read ("" when it has none), and its size
+    #: in price units after conversion.
+    spread_unit: str = ""
+    spread_median: float = float("nan")
+    spread_p99: float = float("nan")
 
     def summary(self) -> str:
         lines = [
@@ -103,6 +108,9 @@ class LoadReport:
                          "when the clocks go back (daylight saving)")
         if self.bars_repaired:
             lines.append(f"  repaired {self.bars_repaired:,} bars whose high/low did not contain open/close")
+        if self.spread_unit:
+            lines.append(f"  spread column read as {self.spread_unit}: median {self.spread_median:.6g}, "
+                         f"1% of bars wider than {self.spread_p99:.6g} (price units)")
         lines += [f"  warning: {w}" for w in self.warnings]
         return "\n".join(lines)
 
@@ -285,9 +293,11 @@ def load_prices(path: str | Path, source_tz: str = "UTC", symbol: str | None = N
     idx = _parse_times(stamp)
     out = pd.DataFrame({k: pd.to_numeric(df[cols[k]], errors="coerce").to_numpy(float)
                         for k in OHLC}, index=idx)
-    for extra in ("volume", "spread"):
-        if extra in cols:
-            out[extra] = pd.to_numeric(df[cols[extra]], errors="coerce").to_numpy(float)
+    if "volume" in cols:
+        out["volume"] = pd.to_numeric(df[cols["volume"]], errors="coerce").to_numpy(float)
+    if "spread" in cols:
+        out["spread"], rep.spread_unit = _spread_in_price_units(df[cols["spread"]],
+                                                                df[cols["close"]])
     rep.detected_format = kind
 
     bad = out.index.isna() | out[list(OHLC)].isna().any(axis=1).to_numpy() \
@@ -315,6 +325,12 @@ def load_prices(path: str | Path, source_tz: str = "UTC", symbol: str | None = N
     if len(out):
         rep.start, rep.end = out.index[0], out.index[-1]
         _describe_spacing(out.index, rep)
+    if "spread" in out and out["spread"].notna().any():
+        rep.spread_median = float(out["spread"].median())
+        rep.spread_p99 = float(out["spread"].quantile(0.99))
+    elif "spread" in out:
+        out = out.drop(columns="spread")
+        rep.spread_unit = ""
     if rep.duplicates_removed > 0.001 * max(rep.rows_read, 1):
         rep.warnings.append(
             f"{rep.duplicates_removed:,} duplicate timestamps "
@@ -324,6 +340,26 @@ def load_prices(path: str | Path, source_tz: str = "UTC", symbol: str | None = N
         rep.warnings.append(f"{rep.bars_repaired:,} bars had a high/low that did not contain the open/close")
     name = symbol or re.split(r"[_\-. ]", path.stem)[0].upper()
     return PriceData(symbol=name, bars=out, report=rep)
+
+
+def _spread_in_price_units(spread: pd.Series, close: pd.Series) -> tuple[np.ndarray, str]:
+    """A spread column converted to price units, and how it was read.
+
+    MetaTrader records spread in whole POINTS - the smallest price step, 0.01 on
+    a two-decimal gold quote, 0.00001 on a five-decimal EURUSD quote - so whole
+    numbers are read as points, with the point taken from the prices' decimals.
+    Anything with a fractional part is taken to be in price units already.
+    """
+    s = pd.to_numeric(spread, errors="coerce")
+    vals = s.dropna()
+    if not len(vals) or not np.allclose(vals, vals.round()):
+        return s.to_numpy(float), "price units"
+    text = close.astype(str).str.strip().head(5000)
+    decimals = text.str.extract(r"\.(\d+)$")[0].str.len().dropna()
+    decimals = decimals[decimals <= 8]          # 1.1000000000000001 is float noise, not a quote
+    places = int(decimals.max()) if len(decimals) else 0
+    point = 10.0 ** -places
+    return (s * point).to_numpy(float), f"points of {point:g}"
 
 
 def _describe_spacing(index: pd.DatetimeIndex, rep: LoadReport) -> None:

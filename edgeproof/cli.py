@@ -78,6 +78,8 @@ def _market(args, symbol: str) -> tuple[MarketSpec, str]:
         swap_long=args.swap_long, swap_short=args.swap_short, contract_size=args.contract,
         leverage=args.leverage, min_lot=args.min_lot, lot_step=args.lot_step, max_lot=args.max_lot,
         quote_to_account=args.quote_to_account, price_is=args.price_is).items() if v is not None}
+    if args.file_spread:
+        over["use_file_spread"] = True
     return replace(PRESETS[key], symbol=symbol, **over), key
 
 
@@ -133,6 +135,13 @@ def cmd_run(args) -> None:
         specs[d.symbol] = spec
         print(f"{d.symbol}: broker settings from preset {key!r}"
               f"{' plus your overrides' if _has_overrides(args) else ''}")
+        if args.file_spread:
+            if "spread" in d.bars:
+                print(f"  spread bar by bar from the file ({d.report.spread_unit}), "
+                      f"at least {spec.spread:g}")
+            else:
+                print(f"  --file-spread: {d.symbol}'s file has no spread column; using "
+                      f"{spec.spread:g} throughout", file=sys.stderr)
         if spec.spread == 0 and spec.commission_per_lot == 0 and spec.slippage == 0:
             print(f"  warning: {d.symbol} has no spread, commission or slippage - a cost-free "
                   "backtest flatters every strategy. Set --spread/--commission/--slippage "
@@ -142,7 +151,7 @@ def cmd_run(args) -> None:
                        limit_valid=args.limit_valid)
     vcfg = ValidationConfig(holdout_frac=args.holdout, control_draws=args.draws,
                             bootstrap_reps=args.bootstrap, run_probes=not args.no_probes,
-                            seed=args.seed)
+                            param_nudge=args.param_nudge, seed=args.seed)
     print(f"\n{strat!r} on {tf}\n")
     live = sys.stderr.isatty()
 
@@ -161,6 +170,13 @@ def cmd_run(args) -> None:
     for g in res.gates:
         mark = "PASS" if g.passed else ("n/a " if g.passed is None else "FAIL")
         print(f"  [{mark}] {g.name:<32} {g.value}")
+    pc = res.probes.get("params") or []
+    if pc:
+        print(f"\n  Parameter check - each setting moved {vcfg.param_nudge:.0%} either way "
+              f"(as set: {res.mean_r:+.3f} R)")
+        for name in dict.fromkeys(x["param"] for x in pc):
+            cells = "   ".join(f"{x['value']:g}: {x['mean_r']:+.3f}" for x in pc if x["param"] == name)
+            print(f"    {name:<18} {cells}")
     for n in res.notes:
         print(f"  note: {n}")
 
@@ -246,6 +262,9 @@ def main(argv: list[str] | None = None) -> None:
     m.add_argument("--max-lot", type=float)
     m.add_argument("--quote-to-account", type=float)
     m.add_argument("--price-is", choices=("bid", "mid"))
+    m.add_argument("--file-spread", action="store_true",
+                   help="use the spread recorded for each bar (MT5 exports have it), with the "
+                        "preset or --spread value as the minimum")
     a = r.add_argument_group("account")
     a.add_argument("--balance", type=float, default=10_000)
     a.add_argument("--risk", type=float, default=1.0, help="risk per trade, %% of equity")
@@ -263,7 +282,10 @@ def main(argv: list[str] | None = None) -> None:
     v.add_argument("--bootstrap", type=int, default=1000)
     v.add_argument("--seed", type=int, default=7, help="random seed for the controls")
     v.add_argument("--no-probes", action="store_true",
-                   help="skip the entry-delay, doubled-cost and limit-fill probes")
+                   help="skip the entry-delay, doubled-cost, limit-fill and parameter checks")
+    v.add_argument("--param-nudge", type=float, default=0.2,
+                   help="parameter check: move each numeric setting this fraction either way "
+                        "(0 = off)")
     r.add_argument("--out", help="folder for trades.csv, gates.csv, summary.json, report.html")
     r.add_argument("--strict", action="store_true",
                    help="exit with code 1 unless the verdict is PASS")

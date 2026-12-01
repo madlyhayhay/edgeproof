@@ -126,6 +126,7 @@ right, that quiet hour lines up in every month.
 | Min lot, lot step, max lot | Your broker's position size rules. |
 | Quote → account | Converts P&L to your account currency. 1.0 when they match; USDJPY with a USD account is about 1/150. |
 | Prices are | `bid` for MT4/MT5 exports; `mid` for many other vendors. |
+| Use the file's spread | Shown when your file has a spread column (MT5 exports do). Every fill and stop then pays the spread of its own bar, with the Spread above as the minimum. |
 
 Presets for gold, major FX pairs, US indices and BTC give typical retail
 values to start from. **Check them against your own broker** - spreads and
@@ -173,6 +174,15 @@ A strategy that passes every gate but trips a robustness probe is marked
 | Entering late | Entering one bar late cuts the result by more than half - possible lookahead, or an effect too fast to trade in practice. |
 | Doubled costs | It loses money with spread, commission and slippage doubled. |
 | Limit fills | For limit orders: it stops working when price must trade *through* the limit rather than merely touch it. |
+
+**The parameter check.** Each numeric setting is also moved 20% down and up -
+lookback 20 becomes 16 and 24 - and the plain backtest re-run. A real effect is
+a broad hill: the neighbours do about as well. A rule tuned to this history is
+a spike, and when a nudge loses more than half the result you get a note
+saying so, with the full picture in the Robustness tab. For now it informs and
+does not change the verdict: on the demo markets the real edges stay positive
+under every nudge, but its false-alarm rate has not been calibrated like the
+gates' yet.
 
 **A PASS is not a promise.** It means the result is unlikely to be one of the
 known mechanical illusions, and the strategy is worth forward-testing on
@@ -270,6 +280,8 @@ validation option.
   costs at all prints a warning.
 - **Parameters are checked.** `--param lookback=1` or `--param long_only=flase`
   stops with an error instead of running something you did not ask for.
+- **Per-bar spread.** `--file-spread` uses the spread column of MT5 exports,
+  with the preset or `--spread` value as the minimum.
 - **Scripts and CI.** `--strict` makes the exit code 1 unless the verdict is
   **PASS** - the output files are still written first.
 
@@ -303,8 +315,13 @@ Every rule has a hand-worked test in [`tests/test_engine.py`](tests/test_engine.
 
 - **Bar-based, not tick-based.** What happened inside a bar is unknown; the
   conservative assumption is used.
-- **Constant spread.** Real spreads widen around news and the daily rollover.
-  Use slippage and the doubled-cost probe to allow for it.
+- **Constant spread, unless your file records it.** Real spreads widen around
+  news and the daily rollover. MT5 exports record each bar's spread: turn on
+  *Use the file's spread* (`--file-spread` on the command line) and each trade
+  pays the spread of the bars it trades on. MetaTrader writes it in points, and
+  the point is read from the prices' decimals - the Data tab shows how it was
+  read, so check it. Otherwise, use slippage and the doubled-cost probe to allow
+  for it.
 - **One position at a time per symbol**, and each symbol gets its own account
   in the Account tab - there is no portfolio-level margin across symbols.
 - **Fixed currency conversion and an approximate swap** (one rollover per
