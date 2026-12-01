@@ -60,6 +60,16 @@ def test_fixed_offset():
     assert t[0] == pd.Timestamp("2024-01-02 00:00", tz="UTC")
 
 
+def test_rows_lost_to_the_clocks_going_back_are_reported(tmp_path):
+    # London, 27 Oct 2024: 01:00-01:59 happens twice, so 01:30 has no single UTC time
+    rows = "\n".join(["2024-10-27 00:30,1,1,1,1", "2024-10-27 01:30,1,1,1,1",
+                      "2024-10-27 02:30,1,1,1,1"])
+    d = load(tmp_path, "X.csv", "time,open,high,low,close\n" + rows, tz="Europe/London")
+    assert len(d.bars) == 2
+    assert d.report.dst_ambiguous_removed == 1
+    assert "daylight saving" in d.report.summary()
+
+
 def test_duplicates_are_removed_and_reported(tmp_path):
     rows = "\n".join(["2024-01-02 00:00,1,1,1,1", "2024-01-02 00:00,1,1,1,1",
                       "2024-01-02 00:01,1,1,1,1"])

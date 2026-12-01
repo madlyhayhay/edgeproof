@@ -63,6 +63,17 @@ TRADE_COLUMNS = [
     # internal - used to replay the same fills in a different direction
     "fill_idx", "end_idx", "ref", "is_limit",
 ]
+_UTC = "datetime64[ns, UTC]"
+_DTYPES = {"signal_time": _UTC, "entry_time": _UTC, "exit_time": _UTC, "direction": "int64",
+           "order": "object", "exit_reason": "object", "nights": "int64", "ambiguous": "bool",
+           "fill_idx": "int64", "end_idx": "int64", "is_limit": "bool"}
+
+
+def empty_trades() -> pd.DataFrame:
+    """A trade table with no rows but the right column types, so that time
+    columns stay times when it is combined with other markets' trades."""
+    return pd.DataFrame({c: pd.Series(dtype=_DTYPES.get(c, "float64"))
+                         for c in TRADE_COLUMNS if c != "symbol"})
 
 
 @dataclass
@@ -215,7 +226,9 @@ def run(signal_bars: pd.DataFrame, base: pd.DataFrame, signals: pd.DataFrame,
     ctx = _Ctx(t, o, h, l, c, step, market, cfg, scale)
     n_base = len(t)
     if n_base < 2 or signals is None or not len(signals):
-        return pd.DataFrame(columns=TRADE_COLUMNS)
+        # Same columns as a run that traded: a market where the strategy never
+        # signals used to come back WITH a symbol column and crash the caller.
+        return empty_trades()
 
     sig_t = pd.DatetimeIndex(signal_bars.index).as_unit("ns").asi8
     n_sig = len(sig_t)
@@ -305,8 +318,9 @@ def run(signal_bars: pd.DataFrame, base: pd.DataFrame, signals: pd.DataFrame,
             "fill_idx": fill_idx, "end_idx": end_idx, "ref": ref, "is_limit": is_limit,
         })
         busy = res["exit_idx"]
-    out = pd.DataFrame(rows, columns=[c for c in TRADE_COLUMNS if c != "symbol"])
-    return out
+    if not rows:
+        return empty_trades()
+    return pd.DataFrame(rows, columns=[c for c in TRADE_COLUMNS if c != "symbol"])
 
 
 def replay(base: pd.DataFrame, trades: pd.DataFrame, directions: np.ndarray,

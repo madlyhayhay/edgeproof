@@ -123,8 +123,9 @@ def _stats(ledger: pd.DataFrame, eq: pd.Series, cfg: AccountConfig, market: Mark
     final = float(eq.iloc[-1]) if len(eq) else start
     peak = eq.cummax()
     dd = (eq - peak)
-    max_dd = float(-dd.min()) if len(dd) else 0.0
-    max_dd_pct = float((-(dd / peak)).max() * 100) if len(dd) else 0.0
+    # max(0.0, ...) so an account that never fell reads 0.0, not -0.0
+    max_dd = max(0.0, float(-dd.min())) if len(dd) else 0.0
+    max_dd_pct = max(0.0, float((-(dd / peak)).max() * 100)) if len(dd) else 0.0
     # deepest point including the worst open loss of each trade
     worst_open = 0.0
     if len(taken):

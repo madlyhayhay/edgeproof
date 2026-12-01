@@ -75,6 +75,9 @@ class LoadReport:
     rows_kept: int = 0
     duplicates_removed: int = 0
     bad_rows_removed: int = 0
+    #: Rows whose local timestamp happened twice (clocks going back for daylight
+    #: saving), so the UTC time cannot be known.
+    dst_ambiguous_removed: int = 0
     bars_repaired: int = 0
     timezone: str = "UTC"
     start: pd.Timestamp | None = None
@@ -95,6 +98,9 @@ class LoadReport:
             lines.append(f"  removed {self.duplicates_removed:,} duplicate timestamps")
         if self.bad_rows_removed:
             lines.append(f"  removed {self.bad_rows_removed:,} rows with missing or non-positive prices")
+        if self.dst_ambiguous_removed:
+            lines.append(f"  removed {self.dst_ambiguous_removed:,} rows whose local time occurs twice "
+                         "when the clocks go back (daylight saving)")
         if self.bars_repaired:
             lines.append(f"  repaired {self.bars_repaired:,} bars whose high/low did not contain open/close")
         lines += [f"  warning: {w}" for w in self.warnings]
@@ -290,7 +296,9 @@ def load_prices(path: str | Path, source_tz: str = "UTC", symbol: str | None = N
     out = out[~bad]
 
     out.index = as_ns(to_utc(pd.DatetimeIndex(out.index), source_tz))
-    out = out[out.index.notna()]
+    ambiguous = out.index.isna()
+    rep.dst_ambiguous_removed = int(ambiguous.sum())
+    out = out[~ambiguous]
     out = out.sort_index()
     dup = out.index.duplicated(keep="first")
     rep.duplicates_removed = int(dup.sum())

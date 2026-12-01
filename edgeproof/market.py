@@ -89,3 +89,34 @@ PRESETS: dict[str, MarketSpec] = {
                          min_lot=0.01, lot_step=0.01, max_lot=10),
     "Custom": MarketSpec("CUSTOM"),
 }
+
+
+def guess_preset(symbol: str) -> str:
+    """The preset whose instrument appears in ``symbol`` (a file-name prefix such
+    as ``XAUUSD`` or ``GOLD``), or "Custom" when nothing matches."""
+    s = symbol.upper()
+    for key, spec in PRESETS.items():
+        if spec.symbol != "CUSTOM" and spec.symbol in s:
+            return key
+    if "XAU" in s or "GOLD" in s:
+        return "XAUUSD (gold)"
+    if any(x in s for x in ("SPX", "SP500", "US500")):
+        return "US500 (S&P 500 CFD)"
+    if any(x in s for x in ("NDX", "NAS", "USTEC")):
+        return "NAS100 (Nasdaq CFD)"
+    if any(x in s for x in ("DJI", "DOW", "US30")):
+        return "US30 (Dow CFD)"
+    if "BTC" in s or "XBT" in s:
+        return "BTCUSD"
+    return "Custom"
+
+
+def find_preset(name: str) -> str | None:
+    """A preset by its full name or its instrument, ignoring case: "XAUUSD (gold)",
+    "xauusd" and "gold" all find the gold preset. None if nothing matches."""
+    want = name.strip().lower()
+    for key, spec in PRESETS.items():
+        if want in (key.lower(), spec.symbol.lower()):
+            return key
+    hits = [key for key in PRESETS if want and want in key.lower()]
+    return hits[0] if len(hits) == 1 else None

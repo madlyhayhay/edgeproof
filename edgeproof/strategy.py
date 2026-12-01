@@ -67,16 +67,7 @@ class Strategy:
                              f"expected {sorted(merged)}")
         merged.update(values)
         for p in self.params:
-            v = merged[p.name]
-            if isinstance(p.default, bool):
-                v = v if isinstance(v, bool) else str(v).lower() in ("1", "true", "yes", "on")
-            elif isinstance(p.default, int):
-                v = int(float(v))
-            elif isinstance(p.default, float):
-                v = float(v)
-            if p.choices is not None and v not in p.choices:
-                raise ValueError(f"{self.name}: {p.name} must be one of {p.choices}, got {v!r}")
-            merged[p.name] = v
+            merged[p.name] = _coerce(self.name, p, merged[p.name])
         self.values = merged
         self.p = SimpleNamespace(**merged)
 
@@ -86,6 +77,51 @@ class Strategy:
     def __repr__(self) -> str:
         args = ", ".join(f"{k}={v!r}" for k, v in self.values.items())
         return f"{type(self).__name__}({args})"
+
+
+_TRUE = ("1", "true", "yes", "on", "y", "t")
+_FALSE = ("0", "false", "no", "off", "n", "f")
+
+
+def _coerce(owner: str, p: Param, v: Any) -> Any:
+    """Convert a value (often a string from the command line) to the parameter's
+    type and check it against the parameter's choices and range. A typo such as
+    ``long_only=flase`` used to become False silently; now it is an error."""
+    def bad(msg: str) -> ValueError:
+        return ValueError(f"{owner}: {p.name} {msg}, got {v!r}")
+
+    if isinstance(p.default, bool):
+        if isinstance(v, (bool, np.bool_)):
+            v = bool(v)
+        else:
+            s = str(v).strip().lower()
+            if s not in _TRUE + _FALSE:
+                raise bad("must be true or false")
+            v = s in _TRUE
+    elif isinstance(p.default, int):
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            raise bad("must be a whole number") from None
+        if not np.isfinite(f) or f != int(f):
+            raise bad("must be a whole number")
+        v = int(f)
+    elif isinstance(p.default, float):
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            raise bad("must be a number") from None
+        if not np.isfinite(v):
+            raise bad("must be a finite number")
+    if p.choices is not None:
+        if v not in p.choices:
+            raise bad(f"must be one of {p.choices}")
+    elif isinstance(v, (int, float)) and not isinstance(v, bool):
+        if p.min is not None and v < p.min:
+            raise bad(f"must be at least {p.min:g}")
+        if p.max is not None and v > p.max:
+            raise bad(f"must be at most {p.max:g}")
+    return v
 
 
 # ---------------------------------------------------------------- helpers

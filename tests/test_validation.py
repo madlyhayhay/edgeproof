@@ -69,6 +69,46 @@ def test_several_markets_add_the_cross_market_gate():
     assert list(v.per_symbol.index) == ["AAA", "BBB"]
 
 
+def test_control_matches_replaying_every_draw():
+    """The control resolves each trade once long and once short and samples from
+    those. That must give exactly what replaying every draw from scratch gives."""
+    from edgeproof import engine
+    from edgeproof.validate import prepare
+    d = make_demo("momentum", years=1, seed=4)
+    vcfg = ValidationConfig(control_draws=6, bootstrap_reps=200, run_probes=False,
+                            run_drift_free=False, seed=11)
+    v = evaluate([d], DonchianBreakout(), "H1", MARKET, EngineConfig(), vcfg)
+    sig, signals = prepare(d, DonchianBreakout(), "H1")
+    trades = engine.run(sig, d.bars, signals, MARKET, EngineConfig())
+    rng = np.random.default_rng(vcfg.seed)                 # the control draws come first
+    slow = [np.nanmean(engine.replay(d.bars, trades, rng.choice([-1, 1], size=len(trades)),
+                                     MARKET, EngineConfig()))
+            for _ in range(vcfg.control_draws)]
+    assert len(trades) > 50
+    np.testing.assert_array_equal(v.control_means, np.array(slow))
+
+
+def test_a_market_with_no_trades_counts_against_the_cross_market_gate():
+    from edgeproof.data import PriceData
+    a = make_demo("momentum", years=1, seed=1, symbol="AAA")
+    b = PriceData("BBB", a.bars.iloc[:300], a.report)    # 5 hours: too short to trade
+    v = evaluate([a, b], DonchianBreakout(), "H1", MARKET, EngineConfig(),
+                 ValidationConfig(control_draws=5, bootstrap_reps=200, run_probes=False))
+    assert list(v.per_symbol.index) == ["AAA", "BBB"]
+    assert v.per_symbol.loc["BBB", "trades"] == 0
+    gate = next(g for g in v.gates if g.key == "symbols")
+    assert gate.value.endswith("of 2 positive")
+    assert gate.passed is False                           # 1 of 2 is short of 2 of 2
+
+
+def test_holdout_text_without_the_drift_free_run():
+    v = evaluate([make_demo("momentum", years=1, seed=1)], DonchianBreakout(), "H1", MARKET,
+                 EngineConfig(), ValidationConfig(control_draws=5, bootstrap_reps=200,
+                                                  run_probes=False, run_drift_free=False))
+    gate = next(g for g in v.gates if g.key == "holdout")
+    assert "nan" not in gate.value
+
+
 class Cheater(Strategy):
     name = "cheater"
     params = (Param("x", 1),)

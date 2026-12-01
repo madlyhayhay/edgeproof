@@ -186,6 +186,17 @@ def lookahead_check(strategy: Strategy, bars: pd.DataFrame,
     return True, "signals are identical with future bars removed"
 
 
+def _stack(frames: list[pd.DataFrame]) -> pd.DataFrame:
+    """Several markets' trades as one table. Empty tables are left out: mixed in,
+    they would turn the time columns into plain objects."""
+    full = [f for f in frames if len(f)]
+    if full:
+        return pd.concat(full, ignore_index=True)
+    out = engine.empty_trades()
+    out.insert(0, "symbol", pd.Series(dtype=object))
+    return out
+
+
 @dataclass
 class _Prepared:
     data: PriceData
@@ -251,23 +262,34 @@ def evaluate(datasets: list[PriceData], strategy: Strategy, timeframe: str,
                          else (True, "no data"))
     tick("lookahead check")
 
-    trades = pd.concat([p.trades for p in prepared], ignore_index=True) \
-        if prepared else pd.DataFrame(columns=["symbol"] + engine.TRADE_COLUMNS)
+    trades = _stack([p.trades for p in prepared])
     trades = trades.sort_values("entry_time", kind="stable").reset_index(drop=True)
     r = trades["r"].to_numpy(float)
     n = len(r)
     notes: list[str] = []
 
     # ---- control: same fills, random direction
+    # A replayed trade's result depends only on its own direction, so every trade
+    # is resolved once long and once short, and each draw just picks one of the
+    # two per trade. Identical numbers to replaying every draw from scratch, for
+    # two replays in total instead of one per draw.
+    both_ways: list[tuple[np.ndarray, np.ndarray] | None] = []
+    for p in prepared:
+        if len(p.trades):
+            up = np.ones(len(p.trades), int)
+            both_ways.append((engine.replay(p.data.bars, p.trades, up, p.market, cfg),
+                              engine.replay(p.data.bars, p.trades, -up, p.market, cfg)))
+        else:
+            both_ways.append(None)
     control_means = np.array([])
     if n:
         draws = []
         for _ in range(vcfg.control_draws):
             parts = []
-            for p in prepared:
-                if len(p.trades):
+            for p, bw in zip(prepared, both_ways):
+                if bw is not None:
                     dirs = rng.choice([-1, 1], size=len(p.trades))
-                    parts.append(engine.replay(p.data.bars, p.trades, dirs, p.market, cfg))
+                    parts.append(np.where(dirs > 0, bw[0], bw[1]))
             allr = np.concatenate(parts) if parts else np.array([])
             draws.append(np.nanmean(allr) if len(allr) else np.nan)
         control_means = np.array(draws, float)
@@ -278,7 +300,7 @@ def evaluate(datasets: list[PriceData], strategy: Strategy, timeframe: str,
     drift_diag = {}
     if vcfg.run_drift_free and n:
         parts = []
-        for p in prepared:
+        for p, bw in zip(prepared, both_ways):
             bars_d, scale = detrend_yearly(p.data.bars)
             sig_d = add_atr(resample(bars_d, timeframe))
             tr_d = engine.run(sig_d, bars_d, strategy.generate(sig_d), p.market, cfg, scale=scale)
@@ -288,9 +310,7 @@ def evaluate(datasets: list[PriceData], strategy: Strategy, timeframe: str,
             # twice the drift's effect. It should shrink to about zero once the
             # path is detrended - if it does not, the detrend is not doing its job.
             if len(p.trades) >= 10:
-                up = np.ones(len(p.trades), int)
-                raw_gap = np.nanmean(engine.replay(p.data.bars, p.trades, up, p.market, cfg)) \
-                    - np.nanmean(engine.replay(p.data.bars, p.trades, -up, p.market, cfg))
+                raw_gap = np.nanmean(bw[0]) - np.nanmean(bw[1])
                 detr_gap = float("nan")
                 if len(tr_d) >= 10:
                     upd = np.ones(len(tr_d), int)
@@ -298,7 +318,7 @@ def evaluate(datasets: list[PriceData], strategy: Strategy, timeframe: str,
                         - np.nanmean(engine.replay(bars_d, tr_d, -upd, p.market, cfg, scale))
                 drift_diag[p.data.symbol] = (float(raw_gap), float(detr_gap))
             tick(f"{p.data.symbol}: drift-free re-run")
-        detr = pd.concat(parts, ignore_index=True).sort_values("entry_time").reset_index(drop=True)
+        detr = _stack(parts).sort_values("entry_time").reset_index(drop=True)
 
     # ---- probes
     probes: dict = {"delay": {}, "cost": None, "limit_fill": None, "drift_long_minus_short": drift_diag}
@@ -424,8 +444,13 @@ def _score(trades, detr, control_means, probes, prepared, vcfg, rng, notes) -> V
         ok = None
         if len(h) >= 10:
             ok = bool(h.mean() > 0 and (len(hd) < 10 or hd.mean() > 0))
-        val = (f"{h.mean():+.3f} R raw, {hd.mean():+.3f} R drift-free on {len(h)} trades"
-               if len(h) else "no trades")
+        if len(hd) >= 10:
+            dpart = f", {hd.mean():+.3f} R drift-free"
+        elif len(detr):
+            dpart = f", drift-free not judged ({len(hd)} trades)"
+        else:
+            dpart = ""
+        val = f"{h.mean():+.3f} R raw{dpart} on {len(h)} trades"
         if len(h) < 10:
             val = f"only {len(h)} trades - not judged"
         add("holdout", "Holds up on the latest data", ok, val,
@@ -437,9 +462,16 @@ def _score(trades, detr, control_means, probes, prepared, vcfg, rng, notes) -> V
     per = (trades.groupby("symbol")["r"].agg(trades="size", mean_r="mean",
                                             win_rate=lambda x: (x > 0).mean())
            if n else pd.DataFrame(columns=["trades", "mean_r", "win_rate"]))
+    # Every market that was loaded, in load order - a market where the rule never
+    # traded counts as one where it did not work, not as one that was not tested.
+    # (Several files of the same symbol are one market.)
+    symbols = list(dict.fromkeys(p.data.symbol for p in prepared))
+    per = per.reindex(symbols)
+    per.index.name = "symbol"
+    per["trades"] = pd.to_numeric(per["trades"]).fillna(0).astype(int)
     if len(detr):
         per["drift_free_r"] = detr.groupby("symbol")["r"].mean()
-    if len(prepared) >= 2:
+    if len(symbols) >= 2:
         pos = int((per["mean_r"] > 0).sum())
         need = math.ceil(len(per) * 2 / 3)
         add("symbols", "Works across markets", pos >= need, f"{pos} of {len(per)} positive",

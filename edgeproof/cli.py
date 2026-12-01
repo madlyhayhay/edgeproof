@@ -2,43 +2,55 @@
 
     edgeproof list
     edgeproof demo  --kind momentum --out data/demo.csv
-    edgeproof run   --data data/XAUUSD_M1.csv --tz NY+7 --preset "XAUUSD (gold)" \\
-                    --strategy donchian --param lookback=20 --tf H1 --out results/
+    edgeproof run   --data data/XAUUSD_M1.csv --tz NY+7 --strategy donchian \\
+                    --param lookback=20 --tf H1 --out results/
 
 ``run`` prints the verdict and writes trades.csv, gates.csv, summary.json and
-(with plotly installed) report.html into ``--out``.
+(with plotly installed) report.html into ``--out``. Each file gets the broker
+preset matching its symbol unless ``--preset`` says otherwise. With ``--strict``
+the exit code is 1 unless the verdict is PASS, for scripts and CI.
 """
 
 from __future__ import annotations
 
 import argparse
-import html
-import json
+import re
 import sys
 from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 
+from . import report
 from .account import AccountConfig, simulate
 from .data import TIMEFRAMES, load_prices
 from .engine import EngineConfig
-from .market import PRESETS, MarketSpec
+from .market import PRESETS, MarketSpec, find_preset, guess_preset
 from .strategies import available
 from .synthetic import KINDS, make_demo
 from .validate import ValidationConfig, evaluate
 
 
+def _norm(s: str) -> str:
+    return re.sub(r"[\s_\-]", "", s.lower())
+
+
 def _find_strategy(name: str, folders: list[str]):
+    """Exact class or display name first; otherwise a unique partial match."""
     found, errors = available(folders)
     for e in errors:
         print(f"warning: {e}", file=sys.stderr)
-    key = name.lower().replace(" ", "").replace("_", "")
-    for display, cls in found.items():
-        cands = (display.lower().replace(" ", ""), cls.__name__.lower())
-        if any(key == c or key in c for c in cands):
-            return cls
+    key = _norm(name)
+    exact = [cls for display, cls in found.items() if key in (_norm(display), _norm(cls.__name__))]
+    if exact:
+        return exact[0]
+    partial = list(dict.fromkeys(cls for display, cls in found.items()
+                                 if key and (key in _norm(display) or key in _norm(cls.__name__))))
+    if len(partial) == 1:
+        return partial[0]
+    if partial:
+        raise SystemExit(f"{name!r} matches several strategies: "
+                         f"{', '.join(c.__name__ for c in partial)}. Give the class name.")
     raise SystemExit(f"no strategy matches {name!r}. Try: edgeproof list")
 
 
@@ -52,23 +64,29 @@ def _parse_params(items: list[str]) -> dict:
     return out
 
 
-def _market(args) -> MarketSpec:
-    if args.preset:
-        if args.preset not in PRESETS:
-            raise SystemExit(f"unknown preset {args.preset!r}; choose from {list(PRESETS)}")
-        spec = PRESETS[args.preset]
+def _market(args, symbol: str) -> tuple[MarketSpec, str]:
+    """The broker settings for one symbol, and the preset they started from."""
+    want = args.preset or "auto"
+    if want.lower() == "auto":
+        key = guess_preset(symbol)
     else:
-        spec = MarketSpec()
+        key = find_preset(want)
+        if key is None:
+            raise SystemExit(f"unknown preset {want!r}; choose from {list(PRESETS)} or 'auto'")
     over = {k: v for k, v in dict(
         spread=args.spread, commission_per_lot=args.commission, slippage=args.slippage,
         swap_long=args.swap_long, swap_short=args.swap_short, contract_size=args.contract,
-        leverage=args.leverage, min_lot=args.min_lot, lot_step=args.lot_step,
+        leverage=args.leverage, min_lot=args.min_lot, lot_step=args.lot_step, max_lot=args.max_lot,
         quote_to_account=args.quote_to_account, price_is=args.price_is).items() if v is not None}
-    return replace(spec, **over)
+    return replace(PRESETS[key], symbol=symbol, **over), key
 
 
-def cmd_list(_args) -> None:
-    found, errors = available(["my_strategies"])
+def _num(v, spec: str) -> str:
+    return format(v, spec) if v is not None and np.isfinite(v) else "-"
+
+
+def cmd_list(args) -> None:
+    found, errors = available(args.strategy_dir)
     print("Strategies")
     for display, cls in found.items():
         params = ", ".join(f"{p.name}={p.default!r}" for p in cls.params)
@@ -94,21 +112,47 @@ def cmd_demo(args) -> None:
 
 
 def cmd_run(args) -> None:
+    # Settle the strategy before loading data: a typo in a parameter should not
+    # have to wait for a multi-gigabyte M1 file to load.
+    cls = _find_strategy(args.strategy, args.strategy_dir)
+    try:
+        strat = cls(**_parse_params(args.param))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    tf = args.tf or cls.timeframe
     datasets = [load_prices(p, source_tz=args.tz) for p in args.data]
     for d in datasets:
         print(d.report.summary())
-    cls = _find_strategy(args.strategy, args.strategy_dir)
-    strat = cls(**_parse_params(args.param))
-    tf = args.tf or cls.timeframe
-    market = _market(args)
-    specs = {d.symbol: replace(market, symbol=d.symbol) for d in datasets}
-    cfg = EngineConfig(max_hold=args.max_hold, limit_fill=args.limit_fill)
+
+    specs: dict[str, MarketSpec] = {}
+    print()
+    for d in datasets:
+        if d.symbol in specs:          # several files of one symbol share its settings
+            continue
+        spec, key = _market(args, d.symbol)
+        specs[d.symbol] = spec
+        print(f"{d.symbol}: broker settings from preset {key!r}"
+              f"{' plus your overrides' if _has_overrides(args) else ''}")
+        if spec.spread == 0 and spec.commission_per_lot == 0 and spec.slippage == 0:
+            print(f"  warning: {d.symbol} has no spread, commission or slippage - a cost-free "
+                  "backtest flatters every strategy. Set --spread/--commission/--slippage "
+                  "or a --preset.", file=sys.stderr)
+
+    cfg = EngineConfig(max_hold=args.max_hold, limit_fill=args.limit_fill,
+                       limit_valid=args.limit_valid)
     vcfg = ValidationConfig(holdout_frac=args.holdout, control_draws=args.draws,
-                            bootstrap_reps=args.bootstrap)
+                            bootstrap_reps=args.bootstrap, run_probes=not args.no_probes,
+                            seed=args.seed)
     print(f"\n{strat!r} on {tf}\n")
-    res = evaluate(datasets, strat, tf, specs, cfg, vcfg,
-                   progress=lambda f, m: print(f"\r  {f:4.0%} {m:<40}", end="", flush=True))
-    print("\r" + " " * 60 + "\r", end="")
+    live = sys.stderr.isatty()
+
+    def progress(f: float, m: str) -> None:
+        if live:
+            print(f"\r  {f:4.0%} {m:<40}", end="", file=sys.stderr, flush=True)
+
+    res = evaluate(datasets, strat, tf, specs, cfg, vcfg, progress=progress)
+    if live:
+        print("\r" + " " * 60 + "\r", end="", file=sys.stderr, flush=True)
 
     print(f"VERDICT: {res.verdict}")
     for r in res.reasons:
@@ -130,77 +174,34 @@ def cmd_run(args) -> None:
         st = acc.stats
         print(f"  {s}: {st['trades_taken']} trades taken, net {st['net_pnl']:+,.2f} "
               f"({st['return_pct']:+.1f}%), max drawdown {st['max_drawdown_pct']:.1f}%, "
-              f"leverage needed up to 1:{st['max_leverage_needed']:.0f} "
+              f"leverage needed up to 1:{_num(st['max_leverage_needed'], '.0f')} "
               f"(broker 1:{st['broker_leverage']:.0f})")
 
     if args.out:
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
-        tr = res.trades.drop(columns=[c for c in ("fill_idx", "end_idx", "ref", "is_limit")
-                                      if c in res.trades])
-        tr.to_csv(out / "trades.csv", index=False)
-        pd.DataFrame([g.__dict__ for g in res.gates]).to_csv(out / "gates.csv", index=False)
-        summary = {
-            "verdict": res.verdict, "reasons": res.reasons, "strategy": repr(strat),
-            "timeframe": tf, "trades": len(res.trades),
-            "mean_r": None if not len(res.trades) else float(res.mean_r),
-            "gates": {g.key: g.passed for g in res.gates},
-            "accounts": {s: {k: (v if not isinstance(v, (np.floating, float)) or np.isfinite(v)
-                                 else None) for k, v in a.stats.items()}
-                         for s, a in accounts.items()},
-            "markets": {s: m.as_dict() for s, m in specs.items()},
-        }
-        (out / "summary.json").write_text(json.dumps(summary, indent=2, default=str))
+        report.trades_frame(res).to_csv(out / "trades.csv", index=False)
+        report.gates_frame(res).to_csv(out / "gates.csv", index=False)
+        (out / "summary.json").write_text(
+            report.summary_json(res, repr(strat), tf, accounts, specs), encoding="utf-8")
         try:
-            _report(out / "report.html", res, accounts, repr(strat), tf)
+            (out / "report.html").write_text(
+                report.html_report(res, accounts, repr(strat), tf, specs), encoding="utf-8")
             print(f"\nwrote trades.csv, gates.csv, summary.json and report.html to {out}")
         except ImportError:
             print(f"\nwrote trades.csv, gates.csv and summary.json to {out} "
                   "(install plotly for report.html)")
 
+    if args.strict and res.verdict != "PASS":
+        raise SystemExit(1)
 
-def _report(path: Path, res, accounts, strat: str, tf: str) -> None:
-    from . import plots
 
-    figs = [plots.control_hist(res.control_means, res.mean_r),
-            plots.cumulative_r(res.trades, res.detrended, res.holdout_start),
-            plots.r_hist(res.trades)]
-    figs += [plots.equity(a.equity, f"{s} - account equity") for s, a in accounts.items()]
-    parts = [f.to_html(full_html=False, include_plotlyjs="cdn" if i == 0 else False)
-             for i, f in enumerate(figs)]
-    color = plots.VERDICT_COLORS.get(res.verdict, plots.SLATE)
-    gates = "".join(
-        f"<tr><td class='{'y' if g.passed else ('na' if g.passed is None else 'n')}'>"
-        f"{'PASS' if g.passed else ('N/A' if g.passed is None else 'FAIL')}</td>"
-        f"<td><b>{html.escape(g.name)}</b><br><span class='why'>{html.escape(g.why)}</span></td>"
-        f"<td class='num'>{html.escape(g.value)}</td></tr>" for g in res.gates)
-    reasons = "".join(f"<li>{html.escape(r)}</li>" for r in res.reasons)
-    path.write_text(f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>edgeproof report</title>
-<style>
-:root {{ --ink:#1B2430; --muted:#5B6774; --line:#E3E7EB; --bg:#F7F8F9; }}
-body {{ background:var(--bg); color:var(--ink); margin:0;
-  font-family:'IBM Plex Sans','Segoe UI',system-ui,sans-serif; }}
-main {{ max-width:1080px; margin:0 auto; padding:28px 16px 64px; }}
-h1 {{ font-size:1.6rem; letter-spacing:-.02em; margin:0 0 4px; }}
-.sub {{ color:var(--muted); margin:0 0 18px; }}
-.verdict {{ border-left:6px solid {color}; background:#fff; border-radius:8px; padding:14px 18px; margin-bottom:20px; }}
-.verdict .v {{ font-family:'IBM Plex Mono',ui-monospace,monospace; font-size:1.4rem; color:{color}; }}
-table {{ width:100%; border-collapse:collapse; background:#fff; border-radius:8px; overflow:hidden; }}
-td {{ border-bottom:1px solid var(--line); padding:10px 12px; vertical-align:top; }}
-td.y {{ color:#1E7A4C; }} td.n {{ color:#B3261E; }} td.na {{ color:var(--muted); }}
-td:first-child {{ font-family:'IBM Plex Mono',ui-monospace,monospace; width:4.5em; }}
-.num {{ font-family:'IBM Plex Mono',ui-monospace,monospace; font-variant-numeric:tabular-nums; white-space:nowrap; }}
-.why {{ color:var(--muted); font-size:.88rem; }}
-.fig {{ background:#fff; border-radius:8px; padding:8px; margin-top:16px; overflow-x:auto; }}
-</style></head><body><main>
-<h1>edgeproof report</h1>
-<p class="sub">{html.escape(strat)} on {html.escape(tf)} &middot; {len(res.trades):,} trades</p>
-<div class="verdict"><div class="v">{html.escape(res.verdict)}</div><ul>{reasons}</ul></div>
-<table>{gates}</table>
-{''.join(f'<div class="fig">{p}</div>' for p in parts)}
-</main></body></html>""", encoding="utf-8")
+_OVERRIDES = ("spread", "commission", "slippage", "swap_long", "swap_short", "contract",
+              "leverage", "min_lot", "lot_step", "max_lot", "quote_to_account", "price_is")
+
+
+def _has_overrides(args) -> bool:
+    return any(getattr(args, k) is not None for k in _OVERRIDES)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -208,7 +209,9 @@ def main(argv: list[str] | None = None) -> None:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("list", help="list strategies and broker presets").set_defaults(fn=cmd_list)
+    ls = sub.add_parser("list", help="list strategies and broker presets")
+    ls.add_argument("--strategy-dir", action="append", default=["my_strategies"])
+    ls.set_defaults(fn=cmd_list)
 
     d = sub.add_parser("demo", help="write a synthetic demo market to a file")
     d.add_argument("--kind", choices=list(KINDS), default="momentum")
@@ -228,7 +231,9 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--tf", choices=list(TIMEFRAMES), help="strategy timeframe")
     r.add_argument("--strategy-dir", action="append", default=["my_strategies"])
     m = r.add_argument_group("broker and symbol")
-    m.add_argument("--preset", help=f"one of: {', '.join(PRESETS)}")
+    m.add_argument("--preset",
+                   help="'auto' (default: the preset matching each file's symbol), a preset "
+                        f"name ({', '.join(PRESETS)}) or its symbol, e.g. XAUUSD")
     m.add_argument("--spread", type=float)
     m.add_argument("--commission", type=float, help="round turn, per lot, account currency")
     m.add_argument("--slippage", type=float)
@@ -238,6 +243,7 @@ def main(argv: list[str] | None = None) -> None:
     m.add_argument("--leverage", type=float, help="1:N")
     m.add_argument("--min-lot", type=float)
     m.add_argument("--lot-step", type=float)
+    m.add_argument("--max-lot", type=float)
     m.add_argument("--quote-to-account", type=float)
     m.add_argument("--price-is", choices=("bid", "mid"))
     a = r.add_argument_group("account")
@@ -246,12 +252,21 @@ def main(argv: list[str] | None = None) -> None:
     a.add_argument("--lots", type=float, help="fixed lots instead of risk sizing")
     a.add_argument("--min-lot-policy", choices=("skip", "round_up"), default="skip")
     v = r.add_argument_group("execution and validation")
-    v.add_argument("--max-hold", type=int, default=48)
+    v.add_argument("--max-hold", type=int, default=48,
+                   help="time exit, in strategy-timeframe bars")
     v.add_argument("--limit-fill", choices=("touch", "penetrate"), default="touch")
-    v.add_argument("--holdout", type=float, default=0.25)
-    v.add_argument("--draws", type=int, default=30)
+    v.add_argument("--limit-valid", type=int, default=12,
+                   help="bars a limit order stays live when the strategy sets none")
+    v.add_argument("--holdout", type=float, default=0.25,
+                   help="fraction of the history judged as unseen, from the end")
+    v.add_argument("--draws", type=int, default=30, help="coin-flip control draws")
     v.add_argument("--bootstrap", type=int, default=1000)
+    v.add_argument("--seed", type=int, default=7, help="random seed for the controls")
+    v.add_argument("--no-probes", action="store_true",
+                   help="skip the entry-delay, doubled-cost and limit-fill probes")
     r.add_argument("--out", help="folder for trades.csv, gates.csv, summary.json, report.html")
+    r.add_argument("--strict", action="store_true",
+                   help="exit with code 1 unless the verdict is PASS")
     r.set_defaults(fn=cmd_run)
 
     args = ap.parse_args(argv)

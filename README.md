@@ -254,13 +254,27 @@ edgeproof demo --kind trending --out data/DEMO_TRENDING.csv
 ```
 
 ```bash
-edgeproof run --data data/XAUUSD_M1.csv --tz NY+7 --preset "XAUUSD (gold)" --strategy donchian --param lookback=20 --tf H1 --out results/
+edgeproof run --data data/XAUUSD_M1.csv --tz NY+7 --strategy donchian --param lookback=20 --tf H1 --out results/
 ```
 
 `run` prints the verdict and every gate, and writes `trades.csv`, `gates.csv`,
 `summary.json` and an HTML report to `--out`. Pass `--data` several times to
 test across markets. `edgeproof run --help` lists every broker, account and
 validation option.
+
+- **Broker settings.** Like the dashboard, each file gets the preset that
+  matches its symbol (`XAUUSD_M1.csv` → gold), so several markets in one run
+  each get their own contract size and costs. `--preset gold` (or `XAUUSD`, or
+  the full name) forces one preset for every file; `--spread`, `--commission`
+  and the other broker flags override single values on top. A run with no
+  costs at all prints a warning.
+- **Parameters are checked.** `--param lookback=1` or `--param long_only=flase`
+  stops with an error instead of running something you did not ask for.
+- **Scripts and CI.** `--strict` makes the exit code 1 unless the verdict is
+  **PASS** - the output files are still written first.
+
+The dashboard has the same exports: after a run, download the HTML report,
+`summary.json`, the gate table or the trades from the buttons under the verdict.
 
 ---
 
@@ -311,6 +325,7 @@ edgeproof/
   engine.py                fills and exits
   account.py               sizing, leverage, margin, equity
   validate.py              the gates and probes
+  report.py                summary.json, gate/trade tables, the HTML report
   synthetic.py             demo markets with known answers
   strategies/builtin.py    example strategies
   cli.py                   command line

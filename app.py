@@ -17,11 +17,11 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from edgeproof import plots
+from edgeproof import plots, report
 from edgeproof.account import AccountConfig, simulate
 from edgeproof.data import TIMEZONES, TIMEFRAMES, clock_check, load_prices, tf_minutes
 from edgeproof.engine import EngineConfig
-from edgeproof.market import PRESETS, MarketSpec
+from edgeproof.market import PRESETS, MarketSpec, guess_preset
 from edgeproof.strategies import available
 from edgeproof.synthetic import KINDS, make_demo
 from edgeproof.validate import ValidationConfig, evaluate
@@ -107,20 +107,6 @@ def _load_demo(kind: str, years: float, seed: int):
     return make_demo(kind, years=years, seed=seed)
 
 
-def _guess_preset(symbol: str) -> str:
-    s = symbol.upper()
-    for key, spec in PRESETS.items():
-        if spec.symbol != "CUSTOM" and spec.symbol in s:
-            return key
-    if "XAU" in s or "GOLD" in s:
-        return "XAUUSD (gold)"
-    if any(x in s for x in ("SPX", "SP500", "US500")):
-        return "US500 (S&P 500 CFD)"
-    if any(x in s for x in ("NDX", "NAS", "USTEC")):
-        return "NAS100 (Nasdaq CFD)"
-    return "Custom"
-
-
 _SPEC_FIELDS = [f.name for f in fields(MarketSpec) if f.name != "symbol"]
 
 
@@ -144,7 +130,7 @@ def _ensure_spec_state(sym: str, demo: bool) -> None:
                           min_lot=0.01, lot_step=0.01, max_lot=100)
         st.session_state[f"preset_{sym}"] = "Custom"
     else:
-        key = _guess_preset(sym)
+        key = guess_preset(sym)
         st.session_state[f"preset_{sym}"] = key
         base = PRESETS[key]
     for f in _SPEC_FIELDS:
@@ -329,7 +315,9 @@ st.sidebar.markdown("### 5 · Validation")
 v1, v2 = st.sidebar.columns(2)
 holdout = v1.number_input("Holdout %", 10, 50, 25, 5,
                           help="The most recent part of the data, judged separately.")
-draws = v2.number_input("Control draws", 5, 200, 30, 5)
+draws = v2.number_input("Control draws", 5, 2000, 30, 5,
+                        help="Coin-flip re-runs of your trades. More draws give a steadier "
+                             "test and cost almost nothing.")
 boot = v1.number_input("Bootstrap reps", 200, 5000, 1000, 100)
 probes = v2.checkbox("Robustness probes", True, help="Entry delay, doubled costs, limit fill.")
 
@@ -349,7 +337,21 @@ for e in load_errors:
 for e in strat_errors:
     st.warning(f"Could not load a strategy from my_strategies/ - {e}")
 
-def _run(datasets_, strat, tf, specs, cfg, vcfg, acfg, example=None) -> None:
+def _data_info(datasets_, demo: bool) -> list:
+    """What the Data tab shows for a run, captured when it ran: the load report
+    and, for intraday broker data, the clock check."""
+    info = []
+    for d in datasets_:
+        r = d.report
+        cc = None
+        if not demo and np.isfinite(r.timeframe_minutes) and r.timeframe_minutes <= 60:
+            cc = clock_check(d.bars)
+        info.append((d.symbol, r, cc))
+    return info
+
+
+def _run(datasets_, strat, tf, specs, cfg, vcfg, acfg, example=None, fingerprint=None,
+         demo=False) -> None:
     try:
         bar = st.progress(0.0, "Starting")
         res = evaluate(datasets_, strat, tf, specs, cfg, vcfg,
@@ -358,7 +360,9 @@ def _run(datasets_, strat, tf, specs, cfg, vcfg, acfg, example=None) -> None:
         accounts = {s: simulate(res.trades[res.trades["symbol"] == s], specs[s], acfg)
                     for s in specs}
         st.session_state["result"] = dict(res=res, accounts=accounts, strat=repr(strat),
-                                          tf=tf, specs=specs, example=example)
+                                          tf=tf, specs=specs, example=example,
+                                          fingerprint=fingerprint,
+                                          data_info=_data_info(datasets_, demo))
     except Exception as exc:  # noqa: BLE001
         st.error(f"{type(exc).__name__}: {exc}")
 
@@ -369,8 +373,19 @@ def _run_example(key: str) -> None:
     d = _load_demo(kind, 3.0, 1)
     spec = MarketSpec(d.symbol, spread=0.01, slippage=0.002, contract_size=100, leverage=30)
     _run([d], DonchianBreakout(**kw), "H1", {d.symbol: spec}, EngineConfig(),
-         ValidationConfig(), AccountConfig(), example=key)
+         ValidationConfig(), AccountConfig(), example=key, demo=True)
 
+
+# Everything the sidebar feeds into a run. A shown result whose fingerprint
+# differs was made with other settings, and says so.
+fingerprint = repr((
+    [(d.symbol, d.report.source, d.report.rows_kept, str(d.report.start), str(d.report.end))
+     for d in datasets],
+    sname, sorted(values.items()), timeframe,
+    [(s, sorted(_spec_for(s).as_dict().items())) for s in symbols],
+    max_hold, limit_valid, limit_fill, holdout, draws, boot, probes,
+    balance, sizing, risk_pct, lots, min_lot_policy,
+))
 
 if run and datasets:
     if "example" in st.query_params:       # your own run replaces the example for good
@@ -390,7 +405,8 @@ if run and datasets:
              AccountConfig(balance=float(balance),
                            sizing="risk_pct" if sizing.startswith("Risk") else "fixed_lots",
                            risk_pct=float(risk_pct), lots=float(lots),
-                           min_lot_policy=min_lot_policy))
+                           min_lot_policy=min_lot_policy),
+             fingerprint=fingerprint, demo=is_demo)
 
 wanted = st.query_params.get("example")
 if wanted in EXAMPLES and not run and \
@@ -439,6 +455,9 @@ if not result:
 if result.get("example"):
     st.info(f"Example: {EXAMPLES[result['example']][2]} (Donchian breakout, H1, demo market). "
             "Load your own data in the sidebar and press Run to replace it.")
+elif result.get("fingerprint") and result["fingerprint"] != fingerprint:
+    st.info("The sidebar has changed since this result was produced. It still shows the "
+            "earlier settings - press **Run** to update it.")
 
 res = result["res"]
 accounts = result["accounts"]
@@ -453,6 +472,34 @@ st.markdown(f'<div class="ep-verdict {cls}"><div class="label">{html.escape(v)}<
             f'<div class="head">{heads[cls]}</div><ul>{items}</ul></div>',
             unsafe_allow_html=True)
 st.caption(f"{result['strat']} on {result['tf']} · {', '.join(result['specs'])}")
+
+
+def _exports(result: dict) -> dict:
+    """Downloadable files for a result, built once and kept with it."""
+    if "exports" not in result:
+        r, acc, strat, tf, specs = (result[k] for k in ("res", "accounts", "strat", "tf", "specs"))
+        out = {"summary": report.summary_json(r, strat, tf, acc, specs).encode(),
+               "gates": report.gates_frame(r).to_csv(index=False).encode(),
+               "trades": report.trades_frame(r).to_csv(index=False).encode()}
+        try:
+            out["report"] = report.html_report(r, acc, strat, tf, specs).encode()
+        except Exception:  # noqa: BLE001 - the other files are still worth having
+            out["report"] = None
+        result["exports"] = out
+    return result["exports"]
+
+
+files = _exports(result)
+d1, d2, d3, d4, _ = st.columns([1.1, 1.1, 1, 1, 2.2])
+if files["report"] is not None:
+    d1.download_button("Report (HTML)", files["report"], "edgeproof-report.html", "text/html",
+                       key="dl_report", help="Verdict, gates, account results and charts in one "
+                                             "page you can keep or share.")
+d2.download_button("Summary (JSON)", files["summary"], "edgeproof-summary.json",
+                   "application/json", key="dl_summary")
+d3.download_button("Gates (CSV)", files["gates"], "edgeproof-gates.csv", "text/csv",
+                   key="dl_gates")
+d4.download_button("Trades (CSV)", files["trades"], "trades.csv", "text/csv", key="dl_trades")
 
 tr = res.trades
 n = len(tr)
@@ -539,10 +586,8 @@ with t_trades:
             table(ex.rename("trades").to_frame())
             st.markdown("**By side**")
             table(side.rename(columns={"size": "trades", "mean": "mean R"}).round(3))
-    show = tr.drop(columns=[c for c in ("fill_idx", "end_idx", "ref", "is_limit") if c in tr])
+    show = report.trades_frame(res)
     table(show.round(4), hide_index=True, height=420)
-    st.download_button("Download trades (CSV)", show.to_csv(index=False).encode(),
-                       "trades.csv", "text/csv")
 
 with t_robust:
     p = res.probes
@@ -572,12 +617,10 @@ with t_robust:
         table(pd.DataFrame(dd, index=["raw prices (R)", "trend removed (R)"]).T.round(4))
 
 with t_data:
-    for d in datasets:
-        r = d.report
-        st.markdown(f"**{d.symbol}** - `{r.source}`")
+    for sym_, r, cc in result.get("data_info") or _data_info(datasets, is_demo):
+        st.markdown(f"**{sym_}** - `{r.source}`")
         st.code(r.summary(), language=None)
-        if r.timeframe_minutes and r.timeframe_minutes <= 60 and not is_demo:
-            cc = clock_check(d.bars)
+        if cc is not None:
             if len(cc):
                 off = cc[cc["offset_hours"] != 0]
                 if len(off) == 0:

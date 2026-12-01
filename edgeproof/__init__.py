@@ -7,7 +7,7 @@ from .market import PRESETS, MarketSpec
 from .strategy import Param, Strategy, market_signals
 from .validate import Validation, ValidationConfig, evaluate, run_backtest
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AccountConfig", "AccountResult", "EngineConfig", "MarketSpec", "PRESETS", "Param",

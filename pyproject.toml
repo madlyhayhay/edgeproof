@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "edgeproof"
-version = "0.1.0"
+version = "0.2.0"
 description = "A backtester built to tell you when your strategy has no edge."
 readme = "README.md"
 requires-python = ">=3.10"

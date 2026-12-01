@@ -132,6 +132,14 @@ def test_swap_nights(entry, exit, nights):
     assert engine._nights(ns(entry), ns(exit), 22) == nights
 
 
+def test_no_signals_gives_the_same_columns_as_a_run_that_traded(bars_factory):
+    bars = bars_factory([(100, 100, 100, 100)] + [FLAT] * 6)
+    none = run(bars, {"bar": [], "direction": []})
+    some = run(bars, {"bar": [0], "direction": [1], "stop": [5.0], "target": [10.0]})
+    assert len(none) == 0 and list(none.columns) == list(some.columns)
+    assert "symbol" not in none.columns                  # the caller inserts it
+
+
 def test_signal_on_the_last_bar_is_not_traded(bars_factory):
     bars = bars_factory([(100, 100, 100, 100)] * 3)
     tr = run(bars, {"bar": [2], "direction": [1], "stop": [1.0], "target": [1.0]})
